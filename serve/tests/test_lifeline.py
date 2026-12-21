@@ -1,0 +1,193 @@
+"""serve/engine/lifeline.py: the engine ends with the server, however the server ends."""
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from serve.engine import lifeline
+
+ROOT = Path(__file__).resolve().parents[2]
+
+SERVER = textwrap.dedent("""
+    import json, os, subprocess, sys, threading, time
+    sys.path.insert(0, {root!r})
+    from serve.engine import lifeline
+    sleeper = [sys.executable, "-c", "import time; time.sleep(600)"]
+    box = []
+    if sys.argv[1] == "thread":                 # started on a request thread that ends at once
+        t = threading.Thread(target=lambda: box.append(lifeline.popen(sleeper)))
+        t.start(); t.join()
+    else:
+        box.append(lifeline.popen(sleeper))
+    print(json.dumps({{"server": os.getpid(), "child": box[0].pid, "group": os.getpgid(box[0].pid),
+                       "server_group": os.getpgid(0)}}), flush=True)
+    time.sleep(600)
+""")
+
+
+class Reap(unittest.TestCase):
+    def test_reap_ends_a_child_that_ignores_terminate(self):
+        stubborn = [sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(600)"]
+        child = lifeline.popen(stubborn)
+        time.sleep(0.5)
+        self.assertGreaterEqual(lifeline.reap(grace=1.0), 1)
+        self.assertIsNotNone(child.poll())
+        self.assertEqual(lifeline.reap(grace=1.0), 0)
+
+
+class Flags(unittest.TestCase):
+    """What the Popen gets on each platform, without starting anything."""
+
+    def test_windows_gets_a_process_group_and_a_job(self):
+        with mock.patch.object(lifeline, "WINDOWS", True), mock.patch.object(lifeline, "_contain") as contain, \
+                mock.patch.object(subprocess, "Popen") as popen:
+            lifeline.popen(["x"], creationflags=0x8)
+        self.assertEqual(popen.call_args.kwargs["creationflags"], 0x8 | lifeline.NEW_PROCESS_GROUP)
+        self.assertNotIn("preexec_fn", popen.call_args.kwargs)
+        contain.assert_called_once_with(popen.return_value)
+
+    def test_posix_starts_from_the_anchor_thread_in_its_own_group_without_a_preexec_fn(self):
+        seen = {}
+
+        def fake(args, **kw):
+            seen["thread"], seen["args"], seen["kw"] = threading.current_thread().name, args, kw
+            return mock.Mock()
+
+        with mock.patch.object(lifeline, "WINDOWS", False), mock.patch.object(subprocess, "Popen", fake):
+            lifeline.popen([sys.executable, "--serve"], cwd="/")
+        self.assertEqual(seen["thread"], "engine-anchor")
+        self.assertNotEqual(seen["thread"], threading.current_thread().name)
+        self.assertEqual(seen["kw"]["cwd"], "/")
+        self.assertEqual(seen["kw"]["process_group"], 0)
+        self.assertNotIn("creationflags", seen["kw"])
+        # a preexec_fn runs Python in the forked child of a threaded server and can deadlock on a lock another thread held
+        self.assertNotIn("preexec_fn", seen["kw"])
+        if lifeline._prctl is not None:
+            self.assertEqual(seen["args"][-2:], [sys.executable, "--serve"])
+            self.assertEqual(seen["args"][0], sys.executable)
+
+    @unittest.skipUnless(lifeline.LINUX, "Linux")
+    def test_a_missing_binary_raises_from_popen_itself(self):
+        with self.assertRaises(FileNotFoundError):
+            lifeline.popen(["/no/such/engine", "--serve"])
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(FileNotFoundError):
+            lifeline.popen(["./no-such-engine"], cwd=d)
+
+    @unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None, "needs PR_SET_PDEATHSIG")
+    def test_the_wrapper_sets_the_death_signal_and_becomes_the_command(self):
+        code = "import ctypes, os; v = ctypes.c_int(); " \
+               "ctypes.CDLL(None).prctl(2, ctypes.byref(v), 0, 0, 0); print(v.value, os.getpid())"
+        out = subprocess.run(lifeline._with_death_signal([sys.executable, "-c", code], os.getpid()),
+                             capture_output=True, text=True, timeout=30, check=True).stdout.split()
+        self.assertEqual(out[0], "9")                       # PR_GET_PDEATHSIG: SIGKILL survived the exec
+
+    @unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None and os.path.exists("/bin/sh"), "needs PR_SET_PDEATHSIG")
+    def test_the_command_sees_the_callers_signals_environment_and_exit_status(self):
+        # the wrapper is Python: its SIGPIPE/SIGXFSZ ignores and its LC_CTYPE coercion (C locale) must not reach the command
+        script = 'grep SigIgn /proc/$$/status; echo "LC=${LC_CTYPE-unset} HOME=$HOME A=$1"; exit 7'
+        env = {"PATH": os.environ["PATH"], "HOME": "/x y", "LANG": "C"}
+        child = lifeline.popen(["/bin/sh", "-c", script, "sh", "a b \u00fc"], env=env, stdout=subprocess.PIPE, text=True)
+        out = child.communicate(timeout=30)[0]
+        self.assertEqual(child.returncode, 7)
+        ignored = int(out.split("SigIgn:")[1].split()[0], 16)      # SIGINT may be ignored by the test runner's own shell
+        self.assertEqual(ignored & (1 << (signal.SIGPIPE - 1) | 1 << (signal.SIGXFSZ - 1)), 0)
+        self.assertIn("LC=unset HOME=/x y A=a b \u00fc", out)
+
+    @unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None, "needs PR_SET_PDEATHSIG")
+    def test_a_parent_that_already_died_kills_the_child(self):
+        done = subprocess.run(lifeline._with_death_signal([sys.executable, "-c", "print('ran')"], 1),
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, -signal.SIGKILL)
+        self.assertEqual(done.stdout, "")
+
+    def test_the_job_object_is_a_no_op_off_windows(self):
+        if os.name == "nt":
+            self.skipTest("Windows")
+        self.assertFalse(lifeline._contain(mock.Mock()))
+
+    def test_contain_closes_job_handle_when_set_information_fails(self):
+        import ctypes
+        from types import SimpleNamespace
+
+        fake_wintypes = SimpleNamespace(HANDLE=ctypes.c_void_p, LPVOID=ctypes.c_void_p,
+                                        LPCWSTR=ctypes.c_wchar_p, DWORD=ctypes.c_uint32)
+        k32 = mock.Mock()
+        k32.CreateJobObjectW.return_value = 12345
+        k32.SetInformationJobObject.return_value = 0
+        saved_job = lifeline._job
+        lifeline._job = None
+        try:
+            with mock.patch.dict(sys.modules, {"ctypes.wintypes": fake_wintypes}), \
+                    mock.patch.object(ctypes, "wintypes", fake_wintypes, create=True), \
+                    mock.patch.object(ctypes, "WinDLL", return_value=k32, create=True):
+                self.assertFalse(lifeline._contain(mock.Mock(_handle=99)))
+            k32.CloseHandle.assert_called_once_with(12345)
+            self.assertIsNone(lifeline._job)
+        finally:
+            lifeline._job = saved_job
+
+
+@unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None, "needs PR_SET_PDEATHSIG")
+class ServerKilled(unittest.TestCase):
+    """A real server process starts a sleeping stand-in the same way the engine is started, then is SIGKILLed."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.script = Path(self.temp.name) / "server.py"
+        self.script.write_text(SERVER.format(root=str(ROOT)), encoding="utf-8")
+        self.pids = []
+        self.addCleanup(self._reap)
+
+    def _reap(self):
+        for pid in self.pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+    def launch(self, mode):
+        proc = subprocess.Popen([sys.executable, str(self.script), mode], stdout=subprocess.PIPE, text=True)
+        info = json.loads(proc.stdout.readline())
+        self.pids += [info["server"], info["child"]]
+        self.assertTrue(self.alive(info["child"]))
+        return proc, info
+
+    @staticmethod
+    def alive(pid):
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+
+    def gone_within(self, pid, seconds=3.0):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if not self.alive(pid):
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_the_child_dies_when_the_server_is_killed(self):
+        for mode in ("main", "thread"):
+            with self.subTest(mode=mode):
+                proc, info = self.launch(mode)
+                proc.kill()
+                proc.wait()
+                self.assertTrue(self.gone_within(info["child"]), "the child outlived the server")
+
+    def test_the_child_has_its_own_process_group(self):
+        proc, info = self.launch("main")
+        self.assertEqual(info["group"], info["child"])
+        self.assertNotEqual(info["group"], info["server_group"])
+        proc.kill()
+        proc.wait()

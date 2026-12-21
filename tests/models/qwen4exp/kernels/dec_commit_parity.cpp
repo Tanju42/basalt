@@ -1,0 +1,277 @@
+// tests/models/qwen4exp/kernels/dec_commit_parity.cpp - DEC_COMMIT's two launches against the commit graph's per-layer calls.
+//
+//     build/dec_commit_parity [--bench | --finisher [--bench] | --lazy [--bench]]
+//
+// GDN: gdn_commit_layers against gdn_conv_commit + gdn_step_norm_multi (state-only commit) per layer; QSA:
+// native_qsa_indexer_commit_layers against the tail restore + n_tok native_qsa_indexer_append calls per layer, also
+// with the window's rotary positions offset from the cells (an image prompt).
+// Every state, conv history and indexer buffer must match bit for bit for n_keep = 0..7 at the model's geometry.
+// Inputs random normal.  --bench: both as CUDA graphs over a window's layers (36 GDN, 12 QSA), in microseconds; the
+// grid-stride GDN form per block count, alone and beside a chain of small copies on another stream.
+// --finisher: the commit with its items claimed from a counter (begin kernel, indexer + PLE commits, GDN kernel on one
+// stream) against the per-layer calls, with the finisher (the first node of the next window) on another stream before,
+// during and after it: what the finisher's stream sees when it returns - every GDN state, conv history, indexer buffer
+// and PLE history - must match bit for bit, for n_keep 1..8, over 200 epochs of both counter sets, and with nothing
+// pending it touches nothing.  With --bench: the finisher's cost with nothing pending and its drain of what is left.
+// --lazy: gdn_commit_lazy against the commit kernel (bit for bit) and a CPU reference (within rounding), for n_keep 1..8:
+// one launch owing every layer, one launch per layer with and without further items, a stop word turned mid-launch, two
+// epochs in a row, nothing owed before the first epoch or after an epoch is done, the commit changing form between
+// epochs (every layer in the commit kernel, or the first there and the rest lazy; settled in between), and the
+// read-ahead (waiting for the pool or the peers, never waiting, every entry on CUDA0, the combine not started: the
+// launches end without the word turning, the wait for it bounded).  With --bench: its throughput
+// against the commit kernel, the cost of a launch with nothing owed and the read-ahead's rate.
+#include "dec_commit_parity.hpp"
+
+using namespace dec_commit_parity_test;
+
+namespace dec_commit_parity_test {
+
+bool parity(cudaStream_t s) {
+    std::mt19937 rng(7);
+    int32_t* commit = nullptr;
+    CK(cudaMalloc(&commit, (2 + MT) * 4));
+    int32_t* rope = nullptr;   // the window's K rotary positions: the cells plus an image prompt's offset
+    CK(cudaMalloc(&rope, MT * 4));
+    Gdn g = make_gdn(rng, 3);
+    Qsa q = make_qsa(rng, 3, commit + 2);
+    const auto q0 = qsa_snapshot(q);
+    bool ok = true, offset_moves = false;
+    for (int n_keep = 0; n_keep <= MT; ++n_keep)
+        for (int p0 : {0, 1, 5, 6, 1001}) {
+            set_commit(commit, n_keep, p0);
+            CK(cudaMemcpy(g.state, g.state0, g.nl * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice));
+            CK(cudaDeviceSynchronize());
+            gdn_ref(g, commit, s);
+            CK(cudaStreamSynchronize(s));
+            const auto ra = host(g.state, g.nl * GDN_FLOATS * 4);
+            for (int blocks : {1, 7, 24, 32, 170}) {
+                CK(cudaMemcpy(g.state, g.state0, g.nl * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice));
+                CK(cudaDeviceSynchronize());
+                gdn_new(g, commit, s, blocks);
+                CK(cudaStreamSynchronize(s));
+                const auto rb = host(g.state, g.nl * GDN_FLOATS * 4);
+                if (ra != rb) { std::printf("  GDN n_keep=%d p0=%d blocks=%d: state differs\n", n_keep, p0, blocks); ok = false; }
+            }
+            qsa_restore(q, q0);
+            CK(cudaDeviceSynchronize());
+            qsa_ref(q, s);
+            CK(cudaStreamSynchronize(s));
+            const auto qa = qsa_snapshot(q);
+            qsa_restore(q, q0);
+            CK(cudaDeviceSynchronize());
+            native_qsa_indexer_commit_layers(q.a, qsa_real_shapes(), RopeScaling{}, s);
+            CK(cudaStreamSynchronize(s));
+            const auto qb = qsa_snapshot(q);
+            if (qa != qb) { std::printf("  QSA n_keep=%d p0=%d: indexer buffers differ\n", n_keep, p0); ok = false; }
+            if (qa == q0 && n_keep > 0) { std::printf("  QSA n_keep=%d p0=%d: no change (no power)\n", n_keep, p0); ok = false; }
+            for (int off : {23, -1}) {   // the commit rotates the kept rows as the window's appends did
+                if (p0 + off < 0) continue;
+                int32_t hr[MT];
+                for (int t = 0; t < MT; ++t) hr[t] = p0 + t + off;
+                CK(cudaMemcpy(rope, hr, sizeof(hr), cudaMemcpyHostToDevice));
+                qsa_restore(q, q0);
+                CK(cudaDeviceSynchronize());
+                qsa_ref(q, s, rope);
+                CK(cudaStreamSynchronize(s));
+                const auto ra_off = qsa_snapshot(q);
+                qsa_restore(q, q0);
+                CK(cudaDeviceSynchronize());
+                q.a.rope_pos = rope; q.a.rope_stride = 1;
+                native_qsa_indexer_commit_layers(q.a, qsa_real_shapes(), RopeScaling{}, s);
+                q.a.rope_pos = nullptr; q.a.rope_stride = 0;
+                CK(cudaStreamSynchronize(s));
+                const auto rb_off = qsa_snapshot(q);
+                if (ra_off != rb_off) {
+                    std::printf("  QSA n_keep=%d p0=%d offset %d: indexer buffers differ\n", n_keep, p0, off);
+                    ok = false;
+                }
+                offset_moves = offset_moves || ra_off != qa;
+            }
+        }
+    if (!offset_moves) { std::printf("  QSA: a rotary offset never changed the pooled keys (no power)\n"); ok = false; }
+    std::printf("dec_commit parity (n_keep 0..7, GDN state + conv, QSA indexer with and without a rotary offset): %s\n",
+                ok ? "BITWISE" : "FAILED");
+    return ok;
+}
+
+void bench(cudaStream_t s) {
+    std::mt19937 rng(11);
+    int32_t* commit = nullptr;
+    CK(cudaMalloc(&commit, (2 + MT) * 4));
+    Gdn g = make_gdn(rng, 36);
+    Qsa q = make_qsa(rng, 12, commit + 2);
+    for (int n_keep : {1, 2, 3, 5}) {
+        set_commit(commit, n_keep, 100);
+        float us[2];
+        for (int path = 0; path < 2; ++path) {
+            cudaGraph_t gr;
+            cudaGraphExec_t ge;
+            CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+            if (path == 0) { gdn_ref(g, commit, s); qsa_ref(q, s); }
+            else { gdn_new(g, commit, s); native_qsa_indexer_commit_layers(q.a, qsa_real_shapes(), RopeScaling{}, s); }
+            CK(cudaStreamEndCapture(s, &gr));
+            CK(cudaGraphInstantiate(&ge, gr, 0));
+            cudaEvent_t e0, e1;
+            CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+            for (int w = 0; w < 3; ++w) CK(cudaGraphLaunch(ge, s));
+            constexpr int REPS = 50;
+            CK(cudaEventRecord(e0, s));
+            for (int r = 0; r < REPS; ++r) CK(cudaGraphLaunch(ge, s));
+            CK(cudaEventRecord(e1, s));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            us[path] = ms * 1000.0f / REPS;
+            CK(cudaGraphExecDestroy(ge)); CK(cudaGraphDestroy(gr));
+        }
+        const double gb = 2.0 * 36 * (double) S * HV * S * 4 / 1e9;   // the states read and written
+        std::printf("bench n_keep=%d: per-layer calls %.1f us | two launches %.1f us (GDN states %.0f MB: %.0f GB/s)\n",
+                    n_keep, us[0], us[1], gb * 1e3, gb / (us[1] * 1e-6));
+        for (int blocks : {8, 16, 24, 32, 48, 85, 170, 340}) {   // the GDN part alone from persistent blocks
+            cudaEvent_t e0, e1;
+            CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+            for (int w = 0; w < 3; ++w) gdn_new(g, commit, s, blocks);
+            constexpr int REPS = 20;
+            CK(cudaEventRecord(e0, s));
+            for (int r = 0; r < REPS; ++r) gdn_new(g, commit, s, blocks);
+            CK(cudaEventRecord(e1, s));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            const double u = ms * 1000.0 / REPS;
+            std::printf("  GDN blocks=%3d: %7.1f us (%.0f GB/s)\n", blocks, u, gb / (u * 1e-6));
+            CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+        }
+    }
+}
+
+// The segment commit against one gdn_commit_layers launch per segment: the whole window's GDN layers (36) over S
+// segments of one row each (the batch window), as CUDA graphs, in microseconds; bitwise equal states first.
+void bench_seg(cudaStream_t s) {
+    std::mt19937 rng(17);
+    constexpr int NL = 36;
+    Gdn g = make_gdn(rng, NL);
+    const size_t layer_floats = GDN_FLOATS;
+    for (int nseg : {1, 2, 5, 8}) {
+        // each segment owns a copy of the states; the window's rows are shared (row k for segment k)
+        std::vector<float*> st(nseg), st_ref(nseg);
+        std::vector<int32_t*> keep(nseg);
+        std::vector<SegRow> rows(nseg);
+        for (int k = 0; k < nseg; ++k) {
+            CK(cudaMalloc(&st[k], NL * layer_floats * 4)); CK(cudaMalloc(&st_ref[k], NL * layer_floats * 4));
+            CK(cudaMemcpy(st[k], g.state0, NL * layer_floats * 4, cudaMemcpyDeviceToDevice));
+            CK(cudaMemcpy(st_ref[k], g.state0, NL * layer_floats * 4, cudaMemcpyDeviceToDevice));
+            CK(cudaMalloc(&keep[k], 4));
+            const int one = 1;
+            CK(cudaMemcpy(keep[k], &one, 4, cudaMemcpyHostToDevice));
+            rows[k] = SegRow{st[k], k, 0, 1, 1, k, 100, nullptr};
+        }
+        SegRow* d_rows = nullptr;
+        CK(cudaMalloc(&d_rows, nseg * sizeof(SegRow)));
+        CK(cudaMemcpy(d_rows, rows.data(), nseg * sizeof(SegRow), cudaMemcpyHostToDevice));
+        auto per_seg = [&] {
+            for (int k = 0; k < nseg; ++k) {
+                GdnCommitLayers a;
+                a.state = st_ref[k]; a.h = g.h + (size_t) k * C; a.qkv = g.qkv + (size_t) k * C;
+                a.gate = g.gate + (size_t) k * HV; a.beta = g.beta + (size_t) k * HV;
+                a.state_stride = GDN_FLOATS; a.h_stride = (size_t) MT * C; a.gb_stride = (size_t) MT * HV;
+                a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = NL; a.n_keep = keep[k];
+                gdn_commit_layers(a, s, 32);
+            }
+        };
+        auto seg = [&] {
+            GdnCommitSeg a;
+            a.rows = d_rows; a.state_stride = GDN_FLOATS; a.h_stride = (size_t) MT * C; a.gb_stride = (size_t) MT * HV;
+            a.h = g.h; a.qkv = g.qkv; a.gate = g.gate; a.beta = g.beta;
+            a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = NL; a.n_rows = nseg;
+            gdn_commit_layers_seg(a, s, 32);
+        };
+        per_seg(); seg();
+        CK(cudaStreamSynchronize(s));
+        bool same = true;
+        for (int k = 0; k < nseg; ++k) same = same && host(st[k], NL * layer_floats * 4) == host(st_ref[k], NL * layer_floats * 4);
+        float us[2];
+        for (int path = 0; path < 2; ++path) {
+            cudaGraph_t gr;
+            cudaGraphExec_t ge;
+            CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+            if (path == 0) per_seg(); else seg();
+            CK(cudaStreamEndCapture(s, &gr));
+            CK(cudaGraphInstantiate(&ge, gr, 0));
+            cudaEvent_t e0, e1;
+            CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+            for (int w = 0; w < 3; ++w) CK(cudaGraphLaunch(ge, s));
+            constexpr int REPS = 50;
+            CK(cudaEventRecord(e0, s));
+            for (int r = 0; r < REPS; ++r) CK(cudaGraphLaunch(ge, s));
+            CK(cudaEventRecord(e1, s));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            us[path] = ms * 1000.0f / REPS;
+            CK(cudaGraphExecDestroy(ge)); CK(cudaGraphDestroy(gr));
+        }
+        const double gb = 2.0 * nseg * NL * (double) S * HV * S * 4 / 1e9;
+        std::printf("bench seg S=%d x 1 row: per-segment launches %.1f us | one segment launch %.1f us (%.0f GB/s), states %s\n",
+                    nseg, us[0], us[1], gb / (us[1] * 1e-6), same ? "bitwise" : "DIFFER");
+        for (int k = 0; k < nseg; ++k) { CK(cudaFree(st[k])); CK(cudaFree(st_ref[k])); CK(cudaFree(keep[k])); }
+        CK(cudaFree(d_rows));
+    }
+}
+
+// A chain of small device copies on its own stream (a stand-in for the draft's short kernels), alone and with the
+// GDN commit launched beside it: how long the chain takes and when the commit ends, both from the common start.
+void contention(cudaStream_t s) {
+    std::mt19937 rng(13);
+    int32_t* commit = nullptr;
+    CK(cudaMalloc(&commit, (2 + MT) * 4));
+    set_commit(commit, 2, 100);
+    Gdn g = make_gdn(rng, 36);
+    cudaStream_t v;
+    CK(cudaStreamCreateWithFlags(&v, cudaStreamNonBlocking));
+    constexpr size_t CH = 4u << 20;
+    constexpr int N = 40;
+    char *src = nullptr, *dst = nullptr;
+    CK(cudaMalloc(&src, CH * N)); CK(cudaMalloc(&dst, CH * N));
+    cudaEvent_t e0, ev, ec;
+    CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&ev)); CK(cudaEventCreate(&ec));
+    for (int blocks : {-1, 8, 16, 24, 32, 48, 85}) {   // -1: the chain alone
+        double sv = 0, sc = 0;
+        constexpr int REPS = 20;
+        for (int r = 0; r < REPS + 2; ++r) {
+            CK(cudaDeviceSynchronize());
+            CK(cudaEventRecord(e0, s));
+            CK(cudaStreamWaitEvent(v, e0, 0));
+            if (blocks >= 0) gdn_new(g, commit, s, blocks);
+            CK(cudaEventRecord(ec, s));
+            for (int i = 0; i < N; ++i) CK(cudaMemcpyAsync(dst + i * CH, src + i * CH, CH, cudaMemcpyDeviceToDevice, v));
+            CK(cudaEventRecord(ev, v));
+            CK(cudaDeviceSynchronize());
+            float mv = 0, mc = 0;
+            CK(cudaEventElapsedTime(&mv, e0, ev)); CK(cudaEventElapsedTime(&mc, e0, ec));
+            if (r >= 2) { sv += mv; sc += mc; }
+        }
+        std::printf("  contention blocks=%3d: chain of %d x %zu MB copies %6.1f us, commit ends at %6.1f us\n", blocks,
+                    N, CH >> 20, sv * 1000 / REPS, blocks >= 0 ? sc * 1000 / REPS : 0.0);
+    }
+}
+
+}  // namespace dec_commit_parity_test
+
+int main(int argc, char** argv) {
+    wait_abort_init();   // the finisher's bounded waits report through it
+    const std::string mode = argc > 1 ? argv[1] : "";
+    cudaStream_t s;
+    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    bool ok = parity(s);
+    if (mode == "--bench") { bench(s); bench_seg(s); contention(s); }
+    if (mode == "--finisher") {
+        ok = finisher_tests(s) && ok;
+        if (argc > 2 && std::string(argv[2]) == "--bench") finisher_bench(s);
+    }
+    if (mode == "--lazy") {
+        ok = lazy_tests(s) && ok;
+        if (argc > 2 && std::string(argv[2]) == "--bench") lazy_bench(s);
+    }
+    return ok ? 0 : 1;
+}
