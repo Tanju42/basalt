@@ -539,21 +539,60 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
-    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter());
+    // what the card holds beside the weights for one conversation of `ctx` tokens: the slots' own buffers, the card's spare and the
+    // conversation's cells (the KV pool is whatever is left over that: every other conversation's cells come out of it)
+    const auto one_conv_at = [&](int64_t ctx) {
+        return shared_bytes(g, ctx, kv_, (int) n_sess) + spare + vision_extra + kSessionOwn + conv_bytes(g, ctx, kv_, has_drafter());
+    };
+    // [one card] the context is sized to the room the weights leave instead of refused: --max-context is the ceiling, the start takes
+    // the largest context (a multiple of kFitStep) whose conversation fits beside the slots' buffers and the spare, less one
+    // session's graphs (attach() keeps that much beside the pool's one whole conversation)
+    int64_t ctx = want;
+    const uint64_t margin = kSessionGraphs;
+    if (one_conv_at(ctx) + margin > free_b) {
+        if (one_conv_at(kFitStep) + margin > free_b)
+            return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv_at(want) >> 20) +
+                                                                " MiB, " + std::to_string(free_b >> 20) + " MiB available; not even " +
+                                                                std::to_string(kFitStep) + " tokens fit")};
+        int64_t lo = kFitStep, hi = want;   // lo fits, hi does not
+        while (hi - lo > kFitStep) {
+            int64_t mid = lo + (hi - lo) / 2 / kFitStep * kFitStep;
+            if (mid <= lo) mid = lo + kFitStep;
+            if (mid >= hi) break;
+            (one_conv_at(mid) + margin <= free_b ? lo : hi) = mid;
+        }
+        basalt::log::info("basalt museglimmer", "context auto-fit: --max-context %lld needs %llu MiB beside the weights, %llu MiB are free: "
+                          "taking %lld tokens (%d slots)", (long long) want, (unsigned long long) (one_conv_at(want) >> 20),
+                          (unsigned long long) (free_b >> 20), (long long) lo, (int) n_sess);
+        ctx = lo;
+    }
+    const uint64_t one_conv = one_conv_at(ctx);
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
-    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), gran);
+    floor_shape_ = kv_floor_shape(pack_, kv_, ctx, (int) n_sess, has_drafter(), gran);
     floor_shapes_ = {floor_shape_};
-    if (one_conv > free_b)
-        return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
+    if (one_conv + margin > free_b)
+        return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(ctx) + " needs " + std::to_string(one_conv >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) + " MiB available; lower --max-context")};
     std::vector<model::KvFloorLaid> laid;
-    if (const std::string e = model::plan_kv_floor(req.kv_floor, {{floor_shape_, free_b - one_conv, UINT64_MAX, 0, floor_shape_.plan.conv(want)}}, laid);
+    if (const std::string e = model::plan_kv_floor(req.kv_floor, {{floor_shape_, free_b - one_conv, UINT64_MAX, 0, floor_shape_.plan.conv(ctx)}}, laid);
         !e.empty())
         return {model::Status::Error, e};
     floor_extras_ = {laid[0].extra};
-    ctx_ = want;
+    ctx_ = ctx;
+    {
+        // the KV one whole conversation takes (the global layers' cells: the window layers' rings are fixed) and what the pool keeps
+        // beyond it for the other slots
+        uint64_t cells = 0;
+        for (int l = 0; l < g.n_layers; ++l)
+            if (!g.swa[(size_t) l]) cells += 2 * cell_bytes(g, kv_, false) * (uint64_t) ctx;
+        basalt::log::info("basalt museglimmer", "context %lld x %llu slots, %s KV: one whole conversation's cells %.0f MiB (%.1f KiB a position), "
+                          "%.0f MiB of the card's %.0f MiB free stay for the pool beyond that%s", (long long) ctx, (unsigned long long) n_sess,
+                          kv_name(kv_), (double) cells / (double) kMiB, (double) cells / (double) ctx / 1024.0,
+                          (double) (free_b - one_conv) / (double) kMiB, (double) free_b / (double) kMiB,
+                          ctx < want ? " (auto-fit below the requested ceiling)" : "");
+    }
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card as the pack stores them (projections, embedding "
                       "and head); context %lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB, g.q6k ? "Q8_0 + Q6_K" : g.q8 ? "Q8_0" : "NVFP4", (long long) ctx_,
