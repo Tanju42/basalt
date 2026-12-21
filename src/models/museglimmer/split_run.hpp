@@ -28,6 +28,7 @@ struct SplitShared {
         cudaStream_t stream = nullptr;     ///< the card's windows and prompt chunks
         std::unique_ptr<Shared> sh;        ///< its forward scratch (no head) and its prompt path
         cudaEvent_t done = nullptr;        ///< a prompt chunk's layers on it are done
+        cudaEvent_t sent = nullptr;        ///< [c >= 1] a prompt chunk's rows from the card before it are copied in (the card before may take the next chunk)
     };
     std::vector<Card> cards;               ///< [card]; [0] the main card's: its event only (the sessions' scratch is Shared)
     /// What card c (>= 1) reads from the card before it: the residual [rows][n_embd] fp32, the next layer's attention input

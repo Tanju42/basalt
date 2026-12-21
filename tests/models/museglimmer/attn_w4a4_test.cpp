@@ -160,6 +160,10 @@ int main(int argc, char** argv) {
     }
     const auto& m = dynamic_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model);
     const auto& g = m.geo();
+    if (g.q8) {
+        std::printf("skip: a Q8_0 pack has no W4A4 prompt path (its prompt products are bf16 on cuBLAS)\n");
+        return 77;
+    }
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, T = 300;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd;

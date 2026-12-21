@@ -6,6 +6,7 @@
 #include "basalt/prefill/fp4_dense.hpp"
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 
 namespace basalt::models::museglimmer {
@@ -17,6 +18,7 @@ SplitShared::~SplitShared() {
         const core::OnDevice on(c.dev);
         c.sh.reset();
         if (c.done) cudaEventDestroy(c.done);
+        if (c.sent) cudaEventDestroy(c.sent);
         if (c.stream) cudaStreamDestroy(c.stream);
     }
     for (void* p : host) cudaFreeHost(p);
@@ -27,7 +29,11 @@ bool SplitShared::sync() const {
     for (const Card& c : cards)
         if (c.stream) {
             const core::OnDevice on(c.dev);
-            ok &= cudaStreamSynchronize(c.stream) == cudaSuccess;
+            const cudaError_t e = cudaStreamSynchronize(c.stream);
+            if (e != cudaSuccess) {   // which card, and why: the sticky error otherwise surfaces as "a card's stream failed" alone
+                basalt::log::error("basalt museglimmer", "card CUDA%d's stream: %s (%s)", c.dev, cudaGetErrorString(e), cudaGetErrorName(e));
+                ok = false;
+            }
         }
     return ok;
 }
@@ -46,6 +52,11 @@ bool SplitShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             return false;
         }
         if (c == 0) continue;
+        if (cudaEventCreateWithFlags(&cd.sent, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            err = "cannot create an event on CUDA" + std::to_string(cd.dev);
+            return false;
+        }
         if (cudaStreamCreateWithFlags(&cd.stream, cudaStreamNonBlocking) != cudaSuccess) {
             cudaGetLastError();
             err = "cannot create a stream on CUDA" + std::to_string(cd.dev);
@@ -123,7 +134,7 @@ void Session::split_main_body(int rows, int head, int64_t full_keys, float* logi
     {
         bk::PdlScope pdl(true, true);
         const Mat& em = m_.embedding();
-        embed_rows(em.w, em.scale, em.rows, x.io, rows, E, g_.rms_eps, x.x, stream_);
+        embed_mat(em, x.io, rows, E, g_.rms_eps, x.x, stream_);
         wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
         layers(x, 0, m_.cut().end(0), rows, full_keys, stream_);
     }
@@ -222,28 +233,56 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
 
 // ---- a prompt chunk or a picture's rows: each card's prompt path in turn, the residual and the next layer's input
 // copied to the next card (no rounding at the cut); the main card's stream waits for the last card.
-void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0) {
+//
+// Pipelined (a Q8_0 pack on two cards, prompt chunks of prefill_chunk): the same work in the same order on each card, but the
+// main card takes chunk k + 1 while the second card is on chunk k. For chunk k, in this order on the host:
+//   split_main(k)   the main card's layers (its tap sum k % 2); its `done` event
+//   split_finish(k - 1)   the main card's side of the taps of the chunk before (their blocks over the rows the second card
+//                   sent), the wait for the last card, the drafter commit of that chunk
+//   split_rest(k)   the later cards' layers (their taps sent, not run)
+// so the main card's stream runs chunk k, then chunk k - 1's taps and commit, then chunk k + 1; the second card waits for
+// the main card's `done` and its own earlier chunk. The rows are bit for bit the serial path's: no arithmetic moves, only
+// when it runs. What it shares between chunks is double-buffered or event-ordered: the main card's residual and bf16 rows (the
+// second card's copies of chunk k are done, `sent`, before chunk k + 1 embeds), the tap sum and its positions (k % 2), the
+// rows of a tap sent to the main card (tap_used_ before the next send).
+void Session::split_main(const int32_t* tokens, const float* pic, int n, int64_t pos0, int parity) {
     SplitShared& sp = *sh_->split;
-    const int E = g_.n_embd;
+    if (parity >= 0) {   // pipelined: the chunk before's copies out of this card's buffers are done before this chunk's rows replace them
+        cudaStreamWaitEvent(stream_, sp.cards[1].sent, 0);
+        sh_->prompt.use_tap_buffer(parity);
+    }
     if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0));
     else sh_->prompt.picture(pic, n, pos0, caches_, stream_, m_.cut().end(0));
+    const core::OnDevice on(sp.cards[0].dev);
+    cudaEventRecord(sp.cards[0].done, stream_);
+}
+
+void Session::split_rest(int n, int64_t pos0, int parity) {
+    SplitShared& sp = *sh_->split;
+    const int E = g_.n_embd;
     const PromptPath* prev = &sh_->prompt;
     cudaStream_t prev_st = stream_;
     for (int c = 1; c < m_.cut().cards(); ++c) {
         const SplitShared::Card& before = sp.cards[(size_t) c - 1];
         SplitShared::Card& cd = sp.cards[(size_t) c];
-        {
+        if (c > 1) {
             const core::OnDevice on(before.dev);
             cudaEventRecord(before.done, prev_st);
         }
         const core::OnDevice on(cd.dev);
         PromptPath& p = cd.sh->prompt;
         p.taps_to(&sh_->prompt, stream_);
+        p.defer_taps(parity >= 0);
         cudaStreamWaitEvent(cd.stream, before.done, 0);
         const int32_t* pos = p.positions(n, pos0, cd.stream);
         cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, (size_t) n * E * 4, cd.stream);
-        cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream);
-        cudaMemcpyPeerAsync(p.gs_rows(), cd.dev, prev->gs_rows(), before.dev, (size_t) n * 4, cd.stream);
+        if (g_.q8) {   // a Q8_0 pack: the next layer's input as bf16 rows
+            cudaMemcpyPeerAsync(p.ab_rows(), cd.dev, prev->ab_rows(), before.dev, (size_t) n * E * 2, cd.stream);
+        } else {
+            cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream);
+            cudaMemcpyPeerAsync(p.gs_rows(), cd.dev, prev->gs_rows(), before.dev, (size_t) n * 4, cd.stream);
+        }
+        if (c == 1) cudaEventRecord(cd.sent, cd.stream);
         p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false);
         prev = &p;
         prev_st = cd.stream;
@@ -253,7 +292,38 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         const core::OnDevice on(last.dev);
         cudaEventRecord(last.done, prev_st);
     }
-    cudaStreamWaitEvent(stream_, last.done, 0);
+    if (parity < 0) cudaStreamWaitEvent(stream_, last.done, 0);
+}
+
+void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0) {
+    split_main(tokens, pic, n, pos0, -1);
+    split_rest(n, pos0, -1);
+}
+
+// A pipelined chunk's end on the main card's stream (see above): the taps of the later cards' layers, the wait for the last
+// card, then the drafter's commit of the chunk.
+void Session::split_finish(int n, int64_t pos0, int parity) {
+    SplitShared& sp = *sh_->split;
+    sh_->prompt.use_tap_buffer(parity);
+    for (int c = 1; c < m_.cut().cards(); ++c) {
+        const core::OnDevice on(sp.cards[(size_t) c].dev);
+        sp.cards[(size_t) c].sh->prompt.drain_taps(n);
+    }
+    cudaStreamWaitEvent(stream_, sp.cards.back().done, 0);
+    if (ds_) sh_->prompt.draft_commit(*ds_, n, pos0, stream_);
+}
+
+/// A Q8_0 pack's prompt chunks on two cards run pipelined unless BASALT_Q8_PIPE=0 (at most one tap on the later card: its rows'
+/// staging on the main card is one buffer).
+bool Session::split_pipelined() const {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_Q8_PIPE");
+        return !(e && e[0] == '0');
+    }();
+    if (!on || !g_.q8 || m_.cut().cards() != 2) return false;
+    int late = 0;
+    for (int j = 0; j < kTaps; ++j) late += kTapLayers[j] >= m_.cut().end(0);
+    return late <= 1;
 }
 
 }  // namespace basalt::models::museglimmer

@@ -45,6 +45,15 @@ void Session::drafter_tap(int j, const float* x, int rows) {
 void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
     if (!m_->has_drafter()) return;
     const int E = m_->geo().n_embd;
+    if (main_ && defer_taps_) {   // [split, pipelined chunks] the rows to the main card's tapx_ (free once the last tap has taken them)
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaStreamWaitEvent(st, tap_used_, 0);
+        cudaMemcpyPeerAsync(main_->tapx_, m_->device(), x, dev, (size_t) rows * E * 4, st);
+        cudaEventRecord(tap_sent_, st);
+        deferred_.push_back(j);
+        return;
+    }
     if (main_) {   // [split] a later card: the rows to the main card, whose path runs the tap (the staging free once it has)
         int dev = 0;
         cudaGetDevice(&dev);
@@ -63,6 +72,18 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
     // the chunk's MLP output is spent once its layer has ended
     product(m_->drafter().fc[j], j == 0 ? dacc_ : mlp_, E, dact_, rows, st);
     if (j > 0) bk::add_scaled(dacc_, mlp_, nullptr, (int64_t) rows * E, st);
+}
+
+// [split, pipelined chunks] On the main card's stream: the blocks of the taps this later card sent (drafter_tap), in the order sent.
+void PromptPath::drain_taps(int rows) {
+    if (!main_) return;
+    const core::OnDevice on(m_->device());
+    for (const int j : deferred_) {
+        cudaStreamWaitEvent(main_st_, tap_sent_, 0);
+        main_->drafter_tap(j, main_->tapx_, rows, main_st_);
+        cudaEventRecord(tap_used_, main_st_);
+    }
+    deferred_.clear();
 }
 
 void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st) {

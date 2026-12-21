@@ -118,6 +118,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
     }
+    // a Q8_0 pack (tools/convert/gguf_museglimmer.py): the projections are ggml type 8 (the loader checks every matrix's own type)
+    constexpr int kTypeQ8_0 = 8;
+    if (const TensorRef* t = p.find("blk.0.ffn_gate.weight")) g.q8 = t->type == kTypeQ8_0;
     return true;
 }
 

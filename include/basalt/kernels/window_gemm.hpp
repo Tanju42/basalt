@@ -30,6 +30,11 @@ enum class Format {
 /// Q8_0 blocks (rows x K, ggml's 34-byte blocks) into Q8 planes, the same bytes, `planes` distinct from `blocks`.
 void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream);
 
+/// Q8 planes (rows x K) as the BF16 values the window kernel multiplies by: each code times its scale (the scale rounded to bf16
+/// first), rounded to bf16 as the kernel rounds it, so a prompt's cuBLAS product over `out` ([rows][K]) and a decode window's
+/// product see the same weights.
+void q8_to_bf16(const void* planes, int64_t rows, int64_t K, uint16_t* out, void* stream);
+
 /// Bytes of a window's activations for K values per row: [16][K] bf16.
 std::size_t act_bytes(int64_t K);
 

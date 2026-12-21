@@ -224,6 +224,198 @@ void parity_q8(int64_t rows, int64_t K) {
     cudaFree(d_blk); cudaFree(d_pl); cudaFree(d_x); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
 }
 
+// Q8_0 blocks as the host rounds them: block b of a row, its codes times the fp16 scale rounded to bf16, rounded to bf16 once
+float q8_weight(const std::vector<uint8_t>& blk, int64_t K, int64_t r, int64_t k) {
+    const size_t b = ((size_t) r * K + k) / 32;
+    __half d;
+    std::memcpy(&d, &blk[b * 34], 2);
+    return bf16f(bf16_of((float) (int8_t) blk[b * 34 + 2 + k % 32] * bf16f(bf16_of(__half2float(d)))));
+}
+
+std::vector<uint8_t> q8_blocks(int64_t rows, int64_t K, float scale) {
+    std::vector<uint8_t> blk((size_t) rows * K / 32 * 34);
+    std::normal_distribution<float> nd;
+    for (size_t b = 0; b < blk.size() / 34; ++b) {
+        const __half d = __float2half(scale * (1.0f + 0.5f * nd(rng)));
+        std::memcpy(&blk[b * 34], &d, 2);
+        for (int k = 0; k < 32; ++k) blk[b * 34 + 2 + k] = (uint8_t) (int8_t) (rng() % 255 - 127);
+    }
+    return blk;
+}
+
+// q8_to_bf16 (a prompt's cuBLAS weights) against the host's rounding of code x scale: bit for bit, the very values the window
+// kernel multiplies by
+void parity_q8_to_bf16(int64_t rows, int64_t K) {
+    const auto blk = q8_blocks(rows, K, 0.01f);
+    uint8_t* d_blk = up(blk);
+    uint8_t* d_pl;
+    cudaMalloc(&d_pl, blk.size());
+    wg::q8_planes(d_blk, rows, K, d_pl, nullptr);
+    uint16_t* d_b;
+    cudaMalloc(&d_b, (size_t) rows * K * 2);
+    wg::q8_to_bf16(d_pl, rows, K, d_b, nullptr);
+    const auto b = down(d_b, (size_t) rows * K);
+    size_t bad = 0;
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t k = 0; k < K; ++k) bad += bf16f(b[(size_t) r * K + k]) != q8_weight(blk, K, r, k);
+    std::printf("%-24s q8_to_bf16 == bf16(code x bf16(scale)) bit for bit: %s\n", "Q8 planes", bad ? "NO  FAIL" : "yes");
+    if (bad) ++fails;
+    cudaFree(d_blk); cudaFree(d_pl); cudaFree(d_b);
+}
+
+// gate and up (Q8) as one SwiGLU call: against the double formula on the kernel's own bf16 weights (the weights the products
+// of a Q8 pack multiply by), the bf16 rows it leaves for down, and bitwise across T and across the rows beside it
+void parity_q8_swiglu(int64_t rows, int64_t K) {
+    const auto gb = q8_blocks(rows, K, 0.01f), ub = q8_blocks(rows, K, 0.012f);
+    uint8_t *d_gb = up(gb), *d_ub = up(ub), *d_g, *d_u;
+    cudaMalloc(&d_g, gb.size());
+    cudaMalloc(&d_u, ub.size());
+    wg::q8_planes(d_gb, rows, K, d_g, nullptr);
+    wg::q8_planes(d_ub, rows, K, d_u, nullptr);
+    const auto x = make_x(K);
+    float* d_x = up(x);
+    void* act;
+    cudaMalloc(&act, wg::act_bytes(K));
+    float* d_h;
+    cudaMalloc(&d_h, (size_t) R * rows * 4);
+    void* d_h16;
+    cudaMalloc(&d_h16, wg::act_bytes(rows));
+    wg::pack(d_x, K, K, R, act, nullptr);
+    wg::Call c;
+    c.fmt = wg::Format::Q8;
+    c.K = K;
+    c.n = 2;
+    c.epi = wg::Epilogue::SwiGLU;
+    c.m[0] = {d_g, rows, nullptr, d_h, rows};
+    c.m[1] = {d_u, rows, nullptr, nullptr, rows};
+    c.act_out = d_h16;
+    need(c);
+    wg::gemm(c, act, R, ws, nullptr);
+    const auto h = down(d_h, (size_t) R * rows);
+    {   // the bf16 rows for the down product: h rounded
+        const auto hb = down((const uint16_t*) d_h16, (size_t) R * rows);
+        int bad = 0;
+        for (size_t i = 0; i < hb.size(); ++i) bad += hb[i] != bf16_of(h[i]);
+        std::printf("%-24s Q8 SwiGLU bf16 rows == bf16(h): %s\n", "Q8 gate+up", bad ? "NO  FAIL" : "yes");
+        if (bad) ++fails;
+    }
+    const auto hx = bf16_rows(act, (size_t) R * K);
+    double worst = 0;
+    std::vector<double> wgr((size_t) K), wur((size_t) K);
+    for (int64_t r = 0; r < rows; r += 29) {
+        for (int64_t k = 0; k < K; ++k) wgr[(size_t) k] = q8_weight(gb, K, r, k), wur[(size_t) k] = q8_weight(ub, K, r, k);
+        for (int t = 0; t < R; ++t) {
+            double sg = 0, su = 0, ag = 0, au = 0;
+            for (int64_t k = 0; k < K; ++k) {
+                const double xv = hx[(size_t) t * K + k];
+                sg += wgr[(size_t) k] * xv;
+                su += wur[(size_t) k] * xv;
+                ag += std::fabs(wgr[(size_t) k] * xv);
+                au += std::fabs(wur[(size_t) k] * xv);
+            }
+            const double ref = sg / (1.0 + std::exp(-sg)) * su;
+            const double tol = ag * std::fabs(su) + au * std::max(std::fabs(sg), 1.0) + 1e-30;
+            worst = std::max(worst, std::fabs(h[(size_t) t * rows + r] - ref) / tol);
+        }
+    }
+    bool ok = worst < 5e-5;
+    std::printf("%-24s Q8 SwiGLU vs double: %.3g%s\n", "Q8 gate+up", worst, ok ? "" : "  FAIL");
+    if (!ok) ++fails;
+    int diff = 0;
+    for (int T : {1, 3, 8, 9, 16, 17, 32, 33, 48, 64}) {
+        cudaMemset(d_h, 0xFF, (size_t) R * rows * 4);
+        wg::gemm(c, act, T, ws, nullptr);
+        diff += std::memcmp(down(d_h, (size_t) T * rows).data(), h.data(), (size_t) T * rows * 4) != 0;
+    }
+    {   // the rows beside it: rows past T hold other values, the first T rows' bits do not move
+        std::normal_distribution<float> nd;
+        for (int T : {1, 5, 16, 40}) {
+            std::vector<float> x2 = x;
+            for (int t = T; t < R; ++t)
+                for (int64_t k = 0; k < K; ++k) x2[(size_t) t * K + k] = 1e3f * nd(rng);
+            float* d_x2 = up(x2);
+            wg::pack(d_x2, K, K, T, act, nullptr);
+            cudaMemset(d_h, 0xFF, (size_t) R * rows * 4);
+            wg::gemm(c, act, T, ws, nullptr);
+            diff += std::memcmp(down(d_h, (size_t) T * rows).data(), h.data(), (size_t) T * rows * 4) != 0;
+            cudaFree(d_x2);
+        }
+        wg::pack(d_x, K, K, R, act, nullptr);
+    }
+    std::printf("%-24s Q8 SwiGLU rows bitwise across T and the rows beside: %s\n", "Q8 gate+up", diff ? "DIFFER  FAIL" : "yes");
+    if (diff) ++fails;
+    cudaFree(d_gb); cudaFree(d_ub); cudaFree(d_g); cudaFree(d_u); cudaFree(d_x); cudaFree(act); cudaFree(d_h); cudaFree(d_h16);
+}
+
+// The fused Q8 SwiGLU pair against two separate Q8 products (each stored as fp32) and the formula silu(gate) x up. P3 left a
+// first version of this check failing (3.35 / 0.0788) and deleted it. P4's finding: the fused call is right. The fused h agrees
+// with the formula on the separate products' own gate and up to ~1e-7 of the terms' magnitude (|g u| + |h|, fp32 rounding of
+// expf / the divide); an error measured against |h| alone is unbounded wherever silu(g) underflows or the product cancels
+// (gate < -12: silu ~ 6e-6 or less, h flushes to -0 against the double formula's 1e-33), and the values of this data reach
+// 1e10 (an error of 100s in absolute terms is 1e-8 relative). The check therefore bounds the terms-relative error and requires
+// every value off by more than 1e-3 relative to |h| to have gate < -12.
+void parity_q8_swiglu_separate(int64_t rows, int64_t K) {
+    const auto gb = q8_blocks(rows, K, 0.01f), ub = q8_blocks(rows, K, 0.012f);
+    uint8_t *d_gb = up(gb), *d_ub = up(ub), *d_g, *d_u;
+    cudaMalloc(&d_g, gb.size());
+    cudaMalloc(&d_u, ub.size());
+    wg::q8_planes(d_gb, rows, K, d_g, nullptr);
+    wg::q8_planes(d_ub, rows, K, d_u, nullptr);
+    const auto x = make_x(K);
+    float* d_x = up(x);
+    void* act;
+    cudaMalloc(&act, wg::act_bytes(K));
+    float *d_h, *d_yg, *d_yu;
+    cudaMalloc(&d_h, (size_t) R * rows * 4);
+    cudaMalloc(&d_yg, (size_t) R * rows * 4);
+    cudaMalloc(&d_yu, (size_t) R * rows * 4);
+    wg::pack(d_x, K, K, R, act, nullptr);
+    wg::Call f;   // the fused pair
+    f.fmt = wg::Format::Q8;
+    f.K = K;
+    f.n = 2;
+    f.epi = wg::Epilogue::SwiGLU;
+    f.m[0] = {d_g, rows, nullptr, d_h, rows};
+    f.m[1] = {d_u, rows, nullptr, nullptr, rows};
+    need(f);
+    wg::gemm(f, act, R, ws, nullptr);
+    wg::Call sg, su;   // the separate products
+    sg.fmt = su.fmt = wg::Format::Q8;
+    sg.K = su.K = K;
+    sg.n = su.n = 1;
+    sg.m[0] = {d_g, rows, nullptr, d_yg, rows};
+    su.m[0] = {d_u, rows, nullptr, d_yu, rows};
+    need(sg);
+    need(su);
+    wg::gemm(sg, act, R, ws, nullptr);
+    wg::gemm(su, act, R, ws, nullptr);
+    const auto h = down(d_h, (size_t) R * rows), yg = down(d_yg, (size_t) R * rows), yu = down(d_yu, (size_t) R * rows);
+    double max_abs = 0, max_h = 0, max_rel_terms = 0, worst_rel = 0;
+    size_t bit_equal = 0, big_rel = 0, big_neg = 0, big_shown = 0;
+    for (size_t i = 0; i < h.size(); ++i) {
+        const double g = yg[i], u = yu[i];
+        const double ref = g / (1.0 + std::exp(-g)) * u;
+        const float reff = (float) (g / (1.0 + std::exp(-g)) * u);
+        const double d = std::fabs((double) h[i] - ref);
+        max_abs = std::max(max_abs, d);
+        max_h = std::max(max_h, std::fabs((double) h[i]));
+        max_rel_terms = std::max(max_rel_terms, d / (std::fabs(g) * std::fabs(u) + std::fabs(ref) + 1e-30));
+        const double rel = d / (std::fabs(ref) + 1e-30);
+        worst_rel = std::max(worst_rel, rel);
+        big_rel += rel > 1e-3;
+        if (rel > 1e-3) { big_neg += g < -12.0; if (big_shown++ < 3) std::printf("    d/|h| > 1e-3: gate %.4g up %.4g fused %.6g formula %.6g\n", g, u, (double) h[i], ref); }
+        bit_equal += std::memcmp(&h[i], &reff, 4) == 0;
+    }
+    // the fused call is held to: within a few fp32 ulp of the formula on the separate products' own gate and up
+    const bool ok = max_rel_terms < 5e-6 && big_neg == big_rel;   // and every value off by more than 1e-3 relative has gate < -12 (silu ~ 0)
+    std::printf("%-24s Q8 fused SwiGLU vs 2 separate Q8 products + formula (%lld x %lld): max |d| %.3g (max |h| %.3g), worst d/(|g u| + |h|) %.3g, "
+                "worst d/|h| %.3g (%zu of %zu values above 1e-3, %zu of them with gate < -12), %.1f%% bit-equal%s\n",
+                "Q8 gate+up", (long long) rows, (long long) K, max_abs, max_h, max_rel_terms, worst_rel, big_rel, h.size(), big_neg,
+                100.0 * (double) bit_equal / (double) h.size(), ok ? "" : "  FAIL");
+    if (!ok) ++fails;
+    cudaFree(d_gb); cudaFree(d_ub); cudaFree(d_g); cudaFree(d_u); cudaFree(d_x); cudaFree(act); cudaFree(d_h); cudaFree(d_yg); cudaFree(d_yu);
+}
+
 // q, k, v as one call: each matrix against the reference
 void parity_multi() {
     const int64_t K = 5120;
@@ -865,6 +1057,11 @@ int main(int argc, char** argv) {
     parity_multi();
     parity_row_scales(8192, 5120);
     parity_q8(5120, 5120);
+    parity_q8_to_bf16(1024, 6656);
+    parity_q8_swiglu(19968, 6656);
+    parity_q8_swiglu(6144, 2048);
+    parity_q8_swiglu_separate(19968, 6656);
+    parity_q8_swiglu_separate(6144, 2048);
     parity_drafter_rounding(6144, 2048, "drafter gate 6144x2048");
     parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
     parity_drafter_ffn(2048, 6144);

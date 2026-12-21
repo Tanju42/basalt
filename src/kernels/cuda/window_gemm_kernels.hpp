@@ -11,6 +11,8 @@ namespace basalt::kernels::wgemm::detail {
 const Kernel& f8(int kw, int nt);
 const Kernel& bf16(int nt);
 const Kernel& q8(int nt);
+/// Q8 as a SwiGLU pair (gate rows in the first warps, up rows in the others), 32 rows of each a block.
+const Kernel& q8_swiglu(int nt);
 /// NVFP4's planning kernels, alone and as a SwiGLU pair: their rows and residency set a call's slices.
 const Kernel& nvfp4();
 const Kernel& nvfp4_swiglu();

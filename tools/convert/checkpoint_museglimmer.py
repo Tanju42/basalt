@@ -44,7 +44,10 @@ sys.path.insert(0, str(HERE.parent))
 from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "museglimmer"
-TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4_PLANES": 45, "MXFP8": V.MXFP8}
+TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4_PLANES": 45, "MXFP8": V.MXFP8, "Q8_0": 8, "Q5_K": 13, "Q6_K": 14}   # 8, 13, 14: ggml's ids
+# ggml's block formats a pack of gguf_museglimmer.py holds: (values per block, bytes per block); a row of K values is
+# K // values * bytes bytes and K must be a multiple of the block's values
+BLOCKS = {"Q8_0": (32, 34), "Q6_K": (256, 210), "Q5_K": (256, 176)}
 TEXT = "model.language_model."
 # the pre-tokenizer split of the release's tokenizer.json (OpenAI's o200k expression, digits in threes from the left)
 SPLIT = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
@@ -252,13 +255,18 @@ class Plan:
             return planes_bytes(ne[1], ne[0])
         if type_name == "MXFP8":
             return V.type_bytes(type_name, ne)
+        if type_name in BLOCKS:
+            vals, size = BLOCKS[type_name]
+            if int(ne[0]) % vals:
+                raise S.ConvertError(f"{type_name} rows of {ne[0]} values, not a multiple of {vals} (a block)")
+            return int(ne[1]) * (int(ne[0]) // vals * size)
         return (2 if type_name == "BF16" else 4) * int(np.prod(ne))
 
     def tensor_bytes(self, item):
         """A tensor's bytes, whole or as chunks (Stream)."""
         name, type_name, ne, fn, _, _ = item
         n = self.type_bytes(type_name, ne)
-        if type_name in ("NVFP4_PLANES", "MXFP8"):
+        if type_name in ("NVFP4_PLANES", "MXFP8") or type_name in BLOCKS:
             return Stream(n, fn())
         b = fn()
         if len(b) != n:

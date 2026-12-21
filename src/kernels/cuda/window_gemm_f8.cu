@@ -43,4 +43,13 @@ const Kernel& q8(int nt) {
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
+// a SwiGLU pair of Q8 matrices: 32 rows of each a block (two warps a matrix), the epilogue the NVFP4 pair's (window_gemm.cuh);
+// the slices come from the call's shapes alone, so a column's sums are the same at every nt
+const Kernel& q8_swiglu(int nt) {
+    constexpr int Q = (int) Format::Q8, RSG = 32;
+    static const Kernel k1 = make_kernel<Q, RSG, 2, CH, ST, 1, MW>(), k2 = make_kernel<Q, RSG, 2, CH, ST, 2, MW>(),
+                        k4 = make_kernel<Q, RSG, 2, CH, ST, 2, MW, 2>(), k8 = make_kernel<Q, RSG, 2, CH, ST, 2, MW, 4>();
+    return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
+}
+
 }  // namespace basalt::kernels::wgemm::detail

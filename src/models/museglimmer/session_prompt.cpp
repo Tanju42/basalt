@@ -22,10 +22,47 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
     int windows = 0;
+    // [Q8_0 pack on two cards] the chunks pipelined over the cards (split_forward.cpp): chunk k + 1 on the main card while the
+    // second card is on chunk k; a chunk's tail on the main card's stream (taps of the second card, commit) is queued after
+    // the next chunk's layers, so `pend` is the chunk whose tail is still to queue.
+    const bool pipe = m_.cut().split() && !r.beside && split_pipelined();
+    struct Pend { int n; int64_t at; int t0; int parity; };
+    std::optional<Pend> pend;
+    int chunk_no = 0;
+    const auto flush = [&]() {   // the pending chunk's tail, and every card idle
+        if (pend) {
+            split_finish(pend->n, pend->at, pend->parity);
+            pend.reset();
+        }
+        if (pipe) {
+            cudaStreamSynchronize(stream_);
+            split_sync();
+        }
+    };
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
+        if (n > kRows && pipe) {
+            try {
+                const int parity = chunk_no++ & 1;
+                split_main(r.tokens + t0, nullptr, n, at, parity);
+                if (pend) split_finish(pend->n, pend->at, pend->parity);
+                split_rest(n, at, parity);
+                const Pend done = pend ? *pend : Pend{0, 0, 0, 0};
+                pend = Pend{n, at, t0 + n, parity};
+                if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
+                hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
+                head_rows_ = 0;     // no logits for these rows
+                if (r.progress && done.n > 0) r.progress(done.t0);   // the chunk before's tail is queued: it is in once the stream gets there
+            } catch (const std::exception& e) {
+                split_sync();
+                return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
+            }
+            t0 += n;
+            continue;
+        }
+        if (pipe) flush();   // a piece on the windows' path: the chunks before are all in
         if (n > kRows) {   // the prompt path
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
@@ -58,6 +95,16 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             cudaStreamSynchronize(stream_);
             r.progress(t0);
         }
+    }
+    if (pipe) {
+        try {
+            flush();
+        } catch (const std::exception& e) {
+            split_sync();
+            return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
+        }
+        if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
+        if (r.progress && r.n_tokens > 0) r.progress(r.n_tokens);
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
     stale_ = false;

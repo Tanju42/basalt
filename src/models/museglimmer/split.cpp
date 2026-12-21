@@ -159,8 +159,8 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra) {
     for (const model::KvFloorLaid& l : laid) floor_extras_.push_back(l.extra);
     floor_shape_ = floor_shapes_[0];
     ctx_ = want;
-    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of NVFP4 over %d cards as the release stores them; context %lld x %d sessions",
-                      (double) weight_bytes_ / (double) (1ull << 30), cut_.cards(), (long long) ctx_, n_sess);
+    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s over %d cards as the pack stores them; context %lld x %d sessions",
+                      (double) weight_bytes_ / (double) (1ull << 30), g.q8 ? "Q8_0" : "NVFP4", cut_.cards(), (long long) ctx_, n_sess);
     return {};
 }
 

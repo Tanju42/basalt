@@ -112,6 +112,22 @@ From Meta's Muse Glimmer 1.5 NVFP4 release (no --sections-from; tools/convert/ch
                      tensors: its NVFP4 projections as NVFP4_PLANES, the rest BF16, every byte as released. --verify
                      takes the same --drafter DIR and compares every drafter tensor byte for byte
 
+From Meta's Muse Glimmer 1.5 NVFP4 release and a GGUF of it (tools/convert/gguf_museglimmer.py)
+  --checkpoint DIR --gguf FILE   the release as above, and Muse-Glimmer-1.5-30B-Q8_0.gguf or the dynamic mix
+                     Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf (llama.cpp's `muse-glimmer`; Q8_0 / Q6_K / Q5_K text matrices): the
+                     text matrices are the GGUF's ggml blocks copied verbatim in the GGUF's type (Q8_0 type 8, Q6_K type 14;
+                     q and k rows put back in the release's order; no `.scale`, no `.input_scale`); a Q5_K matrix is rounded
+                     to Q8_0. A pack of Q8_0 alone has one stacked attn_qgkv per layer; a mixed one keeps four tensors (attn_q,
+                     attn_gate, attn_k, attn_v) with a type each. Norms the GGUF's as BF16 w (fp32(1 + w) checked equal to the
+                     GGUF's, bit for bit; Meta's NVFP4 release's norms are QAT-trained and differ), the vision tower and
+                     --drafter DIR as above from the release. --verify takes the same --checkpoint DIR --gguf FILE (and
+                     --drafter DIR, --bf16-dir DIR) and compares every text byte with the GGUF's
+  --head gguf|q8_0   with it: the head as the GGUF has it (default), or (q8_0, needs --bf16-dir DIR) as Q8_0 rounded from
+                     Meta's BF16 release's lm_head (for a GGUF whose head is Q6_K: ~0.0055 instead of ~0.02 relative RMS)
+  --bf16-dir DIR     Meta's BF16 release: the source of --head q8_0; with --verify also the cross-check of every matrix's
+                     dequantized rows against it
+  --gguf-origin TEXT recorded in the pack's meta beside the GGUF's sha256 (where it came from)
+
 From an EXL3 checkpoint (--sections-from with --exl3)
   --exl3 DIR         an ExLlamaV3 EXL3 checkpoint of the model (config.json and the model-NNNNN-of-NNNNN shards). The
                      routed experts keep their trellis words and fp16 scale vectors (tools/convert/exl3_checkpoint.py).
@@ -685,9 +701,15 @@ def main():
                     help="with an inkling2 --checkpoint: store the fused attention projections (q, k, v, output, gate, "
                          "rel, sink) as BF16 instead of Q8_0, so the pack carries the trunk losslessly; decode then "
                          "reads twice the trunk bytes")
-    ap.add_argument("--head", choices=("fp8", "nvfp4"),
+    ap.add_argument("--head", choices=("fp8", "nvfp4", "q8_0", "gguf"),
                     help="with a qwen35 --checkpoint whose head is BF16: round it to FP8 rows with a scale per row "
-                         "(default) or to NVFP4")
+                         "(default) or to NVFP4; with a Muse Glimmer --checkpoint and --gguf: the head as the GGUF has it "
+                         "(gguf, default) or Q8_0 rounded from the BF16 release (q8_0, needs --bf16-dir)")
+    ap.add_argument("--bf16-dir", metavar="DIR",
+                    help="with a Muse Glimmer --checkpoint and --gguf: Meta's BF16 release (--head q8_0's source; with --verify "
+                         "the cross-check of the dequantized rows)")
+    ap.add_argument("--gguf-origin", metavar="TEXT",
+                    help="with a Muse Glimmer --checkpoint and --gguf: where the GGUF came from, recorded in the pack's meta")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
@@ -780,6 +802,34 @@ def main():
         ap.error("--dfly takes --into and --undo-dir, or --nvfp4")
     if a.dense_q6k and not a.nvfp4:
         ap.error("--dense-q6k needs --nvfp4")
+    if a.checkpoint and a.gguf and Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer":
+        # a Muse Glimmer pack with its text matrices from a GGUF (Q8_0, or the Q8_0 / Q6_K / Q5_K dynamic mix; the release gives the rest)
+        if len(a.gguf) != 1 or a.sections_from or a.mmproj or a.dspark or a.dflash2 or a.hf_dir or a.nvfp4 \
+                or a.splice or a.into or a.exl3 or a.dense_q8_0 or a.requant_dense_q6k or a.dry_run or a.head in ("fp8", "nvfp4"):
+            ap.error("a Muse Glimmer --checkpoint with --gguf takes one --gguf FILE and only --out, --drafter, --name, --workers, "
+                     "--force, --head gguf|q8_0, --bf16-dir, --gguf-origin (or --verify PACK, --drafter, --bf16-dir)")
+        if not Path(a.gguf[0]).is_file():
+            ap.error(f"missing input: {a.gguf[0]}")
+        if a.bf16_dir and not Path(a.bf16_dir).is_dir():
+            ap.error(f"missing input: {a.bf16_dir}")
+        if a.head == "q8_0" and not a.bf16_dir:
+            ap.error("--head q8_0 rounds the head from Meta's BF16 release: give --bf16-dir DIR")
+        if a.verify:
+            if a.out or a.head or a.gguf_origin:
+                ap.error("--verify with --checkpoint and --gguf takes nothing else but --drafter and --bf16-dir")
+            import verify_gguf_museglimmer
+            try:
+                ok = verify_gguf_museglimmer.verify(a.verify, a.checkpoint, a.gguf[0], a.drafter, a.bf16_dir)
+            except S.ConvertError as e:
+                die(str(e))
+            sys.exit(0 if ok else 1)
+        if not a.out:
+            ap.error("--out is required")
+        import gguf_museglimmer as GM
+        GM.build(a, Job, fingerprint, die)
+        return
+    if a.head in ("q8_0", "gguf") or a.bf16_dir or a.gguf_origin:
+        ap.error("--head gguf|q8_0, --bf16-dir and --gguf-origin go with a Muse Glimmer --checkpoint and --gguf")
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
         glimmer = checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
         if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer):

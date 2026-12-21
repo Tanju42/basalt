@@ -34,6 +34,7 @@ constexpr uint64_t kMiB = 1ull << 20;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
+constexpr int kTypeQ8_0 = 8;   // ggml's block_q8_0: 34 bytes per 32 values (an fp16 scale, 32 int8 codes)
 constexpr uint64_t kCardSpare = (uint64_t) models::kMuseglimmerReserve.mib * kMiB;   // the default reserve
 
 // --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
@@ -111,8 +112,9 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets) {
     namespace wg = basalt::kernels::wgemm;
     partial = tickets = 0;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+    const wg::Format tf = g.q8 ? wg::Format::Q8 : wg::Format::Nvfp4;   // the text matrices' format
     wg::Call c[4];
-    for (wg::Call& x : c) x.fmt = wg::Format::Nvfp4;
+    for (wg::Call& x : c) x.fmt = tf;
     c[0].K = E, c[0].m[0].rows = 2 * qd + 2 * kd;                               // the stacked attention projections
     c[1].K = qd, c[1].m[0].rows = E;                                            // the output projection
     c[2].K = E, c[2].m[0].rows = c[2].m[1].rows = g.n_ff, c[2].n = 2, c[2].epi = wg::Epilogue::SwiGLU;   // gate and up
@@ -124,7 +126,7 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets) {
         tickets = std::max(tickets, t);
     }
     wg::Call h;   // the head
-    h.fmt = wg::Format::Nvfp4;
+    h.fmt = tf;
     h.K = E, h.m[0].rows = g.vocab_rows();
     size_t p = 0, t = 0;
     wg::workspace_need(h, p, t);
@@ -220,12 +222,20 @@ float* MuseGlimmerModel::small_f32(const std::string& name, core::LoadPlan& read
     return static_cast<float*>(p);
 }
 
+float* MuseGlimmerModel::small_f32_opt(const std::string& name, core::LoadPlan& reads, int file, std::string& err) {
+    if (!pack_.find(name)) return nullptr;
+    return small_f32(name, reads, file, err);
+}
+
 bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
-    if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(rows, K) || t->shape.size() != 2 ||
-        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows || !nvfp4p::fits(rows, K)) {
-        err = name + ".weight" + (t ? " is not NVFP4_PLANES [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    const bool shaped = t && t->shape.size() == 2 && (int64_t) t->shape[0] == K && (int64_t) t->shape[1] == rows;
+    // the tensor's own type picks the matrix's format: NVFP4 planes (the release's) or Q8_0 blocks (a Q8_0 pack: the GGUF's)
+    const bool q8 = t && t->type == kTypeQ8_0;
+    if (!shaped || !(q8 ? K % 32 == 0 && t->bytes == (uint64_t) (rows * (K / 32) * 34)
+                        : t->type == kTypeNvfp4Planes && t->bytes == (uint64_t) nvfp4p::bytes(rows, K) && nvfp4p::fits(rows, K))) {
+        err = name + ".weight" + (t ? " is not NVFP4_PLANES or Q8_0 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
     void* p = device_buf(t->bytes);
@@ -244,8 +254,56 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     m.rows = rows;
     m.K = K;
     weight_bytes_ += t->bytes;
+    if (q8) {   // laid out as planes once the reads have landed (q8_to_planes); the scales are in them, no tensor scale
+        m.fmt = kernels::wgemm::Format::Q8;
+        m.scale = nullptr;
+        q8_todo_.push_back({&m, load_dev_});
+        return true;
+    }
+    m.fmt = kernels::wgemm::Format::Nvfp4;
     m.scale = small_f32(name + ".scale", reads, file, err);
     return m.scale != nullptr;
+}
+
+// The Q8_0 matrices as the file holds them (ggml's 34-byte blocks) to Q8 planes (the window products' format): each through a
+// scratch of its size on its own card, copied back over the blocks it was made from.
+bool MuseGlimmerModel::q8_to_planes(std::string& err) {
+    std::map<int, uint64_t> need;   // each card's largest matrix: one scratch of it a card, freed after the last
+    for (const auto& [m, dev] : q8_todo_) need[dev] = std::max(need[dev], (uint64_t) (m->rows * (m->K / 32) * 34));
+    std::map<int, void*> scratch;
+    const auto release = [&] {
+        for (auto& [dev, p] : scratch) {
+            const core::OnDevice on(dev);
+            cudaFree(p);
+        }
+    };
+    for (const auto& [dev, bytes] : need) {
+        const core::OnDevice on(dev);
+        void* p = nullptr;
+        if (cudaMalloc(&p, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            release();
+            err = "out of device memory laying out the Q8_0 matrices as planes (" + std::to_string(bytes >> 20) + " MiB of scratch on CUDA" +
+                  std::to_string(dev) + ")";
+            return false;
+        }
+        scratch[dev] = p;
+    }
+    for (const auto& [m, dev] : q8_todo_) {
+        const core::OnDevice on(dev);
+        const uint64_t bytes = (uint64_t) (m->rows * (m->K / 32) * 34);
+        kernels::wgemm::q8_planes(m->w, m->rows, m->K, scratch[dev], nullptr);
+        const cudaError_t e = cudaMemcpy(const_cast<uint8_t*>(m->w), scratch[dev], bytes, cudaMemcpyDeviceToDevice);
+        if (e != cudaSuccess) {
+            cudaGetLastError();
+            release();
+            err = std::string("cannot lay out a Q8_0 matrix as planes: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    release();
+    q8_todo_.clear();
+    return true;
 }
 
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions);
@@ -284,6 +342,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return {model::Status::Error, "museglimmer: cannot open " + path};
     const int file = reads.file_fd(fd_);
+    q8_todo_.clear();
+    reads.after_reads([this](std::string& e) { return q8_to_planes(e); });
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "museglimmer: " + e}; };
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
@@ -332,9 +392,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
             !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
             return fail(err);
-        if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
-            !(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err)))
+        // the release's static activation scales feed the NVFP4 prompt path's W4A4 MLP: a Q8_0 pack has none (its prompt path
+        // runs BF16 products), and an NVFP4 projection without them is refused
+        if (w.gate.q8()) {
+            w.in_gate_up = w.in_down = nullptr;
+        } else if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
+                   !(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err))) {
             return fail(err);
+        }
     }
     load_dev_ = device_;
 

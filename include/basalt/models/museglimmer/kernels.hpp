@@ -194,6 +194,14 @@ void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 /// `norm` false: the rows as the table holds them, without the norm (the drafter's anchor and mask rows).
 void embed_rows(const uint8_t* table, const float* scale, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps,
                 float* out, void* stream, bool norm = true);
+/// embed_rows for a Q8 table: Q8 planes [n_rows][width] (window_gemm.hpp: int8 codes, then fp16 scales per 32 values), each value
+/// the code times its scale in fp32; `norm` as above.
+void embed_rows_q8(const uint8_t* table, int64_t n_rows, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream,
+                   bool norm = true);
+
+/// out[i] = bf16(silu(gate[i]) * up[i]) over n values (fp32 in), the SwiGLU epilogue's formula: the prompt path's MLP over the
+/// products of a Q8 pack (gate and up as fp32 rows).
+void swiglu_bf16(const float* gate, const float* up, int64_t n, void* out, void* stream);
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// add_norm, then rms(x[r]) * w_next (eps_next) as bf16 rows of window_gemm.hpp into `act`: the bits of add_norm followed

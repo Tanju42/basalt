@@ -10,7 +10,7 @@ add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/mode
   src/models/museglimmer/batch_draft.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm prefill_fp4 cublas_library core
+target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm prefill_fp4 prefill_q8 cublas_library core
   ${_gpu_runtime_target})
 include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
@@ -55,6 +55,11 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_glue_parity PRIVATE museglimmer_kernels window_gemm ${_gpu_runtime_target})
   basalt_gpu_test(NAME museglimmer_glue_parity COMMAND museglimmer_glue_parity)
   set_tests_properties(museglimmer_glue_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # a Q8_0 pack's prompt products: the W8A8 int8 GEMM against an exact product of its planes and against v1's bf16 cuBLAS (GPU, synthetic)
+  add_executable(museglimmer_q8_prefill_parity tests/models/museglimmer/q8_prefill_parity.cu)
+  target_link_libraries(museglimmer_q8_prefill_parity PRIVATE prefill_q8 window_gemm cublas_library ${_gpu_runtime_target})
+  basalt_gpu_test(NAME museglimmer_q8_prefill_parity COMMAND museglimmer_q8_prefill_parity)
+  set_tests_properties(museglimmer_q8_prefill_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # the NVFP4 KV cache's format, decode and prompt readers against references (GPU, synthetic)
   add_executable(museglimmer_kv_nvfp4_parity tests/models/museglimmer/kv_nvfp4_parity.cu)
   target_link_libraries(museglimmer_kv_nvfp4_parity PRIVATE museglimmer_kernels ${_gpu_runtime_target})

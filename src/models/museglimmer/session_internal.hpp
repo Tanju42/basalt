@@ -224,6 +224,10 @@ private:
     void split_card_body(int card, int rows, int64_t full_keys);
     void split_main_body(int rows, int head, int64_t full_keys, float* logits);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0);
+    void split_main(const int32_t* tokens, const float* rows, int n, int64_t pos0, int parity);
+    void split_rest(int n, int64_t pos0, int parity);
+    void split_finish(int n, int64_t pos0, int parity);
+    bool split_pipelined() const;
     bool split_sync() const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
     // scratch's rows hold

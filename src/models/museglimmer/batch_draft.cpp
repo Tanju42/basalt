@@ -80,7 +80,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         {
             bk::PdlScope pdl(true, true);
             const Mat& em = m_.embedding();
-            embed_rows(em.w, em.scale, em.rows, d.tok, R, E, g_.rms_eps, d.x, s, false);
+            embed_mat(em, d.tok, R, E, g_.rms_eps, d.x, s, false);
             spec::dflash2::Scratch<float> sc;
             sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bh = d.bh, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
             sc.battn = d.battn, sc.bao = d.bao, sc.tmp = d.tmp, sc.h = d.h, sc.bpos = d.bpos;
@@ -96,7 +96,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             wg::norm_pack(rows, w.norm, dg.eps, E, Rh, d.act, nullptr, s);
             const Mat& hm = m_.head();
             wg::Call c;
-            c.fmt = wg::Format::Nvfp4;
+            c.fmt = hm.fmt;
             c.K = E;
             c.m[0] = {hm.w, hm.rows, hm.scale, d.hraw, hm.rows};
             wg::gemm(c, d.act, Rh, sh.ws, s);

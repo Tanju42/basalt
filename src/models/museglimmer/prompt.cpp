@@ -6,11 +6,13 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/prefill/q8_gemm.hpp"
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -21,6 +23,16 @@ namespace basalt::models::museglimmer {
 namespace wg = basalt::kernels::wgemm;
 namespace bk = basalt::kernels;
 namespace fp4d = basalt::prefill::fp4_dense;
+namespace pq8 = basalt::prefill::q8;
+
+Q8Prefill q8_prefill_mode() {
+    static const Q8Prefill mode = [] {
+        const char* e = std::getenv("BASALT_Q8_PREFILL");
+        const std::string v = e ? e : "";
+        return v == "bf16" ? Q8Prefill::Bf16 : v == "both" ? Q8Prefill::Both : Q8Prefill::Int8;
+    }();
+    return mode;
+}
 
 // One allocation carved into the chunk's buffers; with no base it only counts, so the sizing and the allocation agree.
 struct PromptPath::Carve {
@@ -42,10 +54,34 @@ void PromptPath::layout(Carve& c, const Geometry& g) {
     qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
     a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
     gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
-    wb_ = c.take<uint16_t>(g.draft.layers > 0 ? E * E : 0);   // the drafter's matrices (its fc blocks [E][E] the largest)
+    // the drafter's matrices (its fc blocks [E][E] the largest); a Q8_0 pack's v1 products: its gate and down (the int8 path needs none)
+    wb_n_ = g.q8 && q8_prefill_mode() != Q8Prefill::Int8 ? F * E : g.draft.layers > 0 ? E * E : 0;
+    wb_ = c.take<uint16_t>(wb_n_);
     blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
     zero_ = c.take<float>(1);
-    if (g.draft.layers > 0) dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+    one_ = c.take<float>(1);
+    if (g.q8) {   // the products' bf16 inputs, and the MLP's gate and up in fp32 (the SwiGLU rounds once, as the decode window's does)
+        ab_ = c.take<uint16_t>(C * std::max(E, qd));
+        hb_ = c.take<uint16_t>(C * F);
+        gf_ = c.take<float>(C * F);
+        uf_ = c.take<float>(C * F);
+        if (q8_prefill_mode() != Q8Prefill::Bf16) {
+            a8_ = c.take<uint8_t>(pq8::act_bytes((int64_t) C, (int64_t) std::max({E, qd, F})));
+            // a product's weight scales, transposed for the GEMM into one of two planes (gate and up are one launch) as it runs:
+            // [K / 32][rows padded], at most the largest text matrix's. A resident transposed copy of every matrix (+6 % of the
+            // weights, ~1.7 GB) moved three layers to the slower card; the transpose is ~1 % of a chunk.
+            const size_t sct = std::max({pq8::scale_plane_bytes(2 * qd + 2 * kd, E), pq8::scale_plane_bytes(E, qd),
+                                         pq8::scale_plane_bytes(F, E), pq8::scale_plane_bytes(E, F)});
+            sct_[0] = c.take<uint8_t>(sct);
+            sct_[1] = c.take<uint8_t>(sct);
+        }
+    }
+    if (g.draft.layers > 0) {
+        dacc_buf_[0] = dacc_buf_[1] = c.take<float>(C * E);
+        if (g.q8) dacc_buf_[1] = c.take<float>(C * E), tapx_ = c.take<float>(C * E);   // pipelined prompt chunks (split_prompt)
+        dacc_ = dacc_buf_[0];
+        dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+    }
 }
 
 uint64_t PromptPath::bytes(const Geometry& g) {
@@ -63,7 +99,7 @@ PromptPath::~PromptPath() {
     for (cudaEvent_t e : {tap_sent_, tap_used_})
         if (e) cudaEventDestroy(e);
     if (io_h_) cudaFreeHost(io_h_);
-    if (cpos_h_) cudaFreeHost(cpos_h_);
+    if (cpos_h_buf_[0]) cudaFreeHost(cpos_h_buf_[0]);
     if (blas_) cublasDestroy((cublasHandle_t) blas_);
     if (base_) cudaFree(base_);
 }
@@ -71,7 +107,7 @@ PromptPath::~PromptPath() {
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
-        (m.geo().draft.layers > 0 && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
+        (m.geo().draft.layers > 0 && cudaMallocHost((void**) &cpos_h_buf_[0], 2 * 3 * (size_t) kChunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
@@ -79,6 +115,7 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "out of memory for the prompt path's staging";
         return false;
     }
+    if (cpos_h_buf_[0]) cpos_h_buf_[1] = cpos_h_buf_[0] + 3 * (size_t) kChunk, cpos_h_ = cpos_h_buf_[0];
     int lo = 0, hi = 0;
     cudaDeviceGetStreamPriorityRange(&lo, &hi);
     if (cudaStreamCreateWithPriority(&beside_, cudaStreamNonBlocking, hi) != cudaSuccess) {
@@ -108,6 +145,7 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
             }
         }
     }
+    q8_int8_ = q8_prefill_mode() != Q8Prefill::Bf16;
     cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
     cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
     return unpark(err);
@@ -133,6 +171,8 @@ bool PromptPath::unpark(std::string& err) {
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m_->geo());
     cudaMemset(zero_, 0, sizeof(float));
+    const float one = 1.0f;
+    cudaMemcpy(one_, &one, sizeof one, cudaMemcpyHostToDevice);
     return true;
 }
 
@@ -165,34 +205,110 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
     const Mat& em = m.embedding();
-    embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    embed_mat(em, io_, rows, g.n_embd, g.rms_eps, x_, st);
     const int32_t* pos = io_ + kChunk;
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
 }
 
-// The drafter's products: the release's NVFP4 weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
-// accumulation) from the matrix's values written out as bf16 for the call (exact), its tensor scale applied to the sums.
+// The drafter's products and a Q8_0 pack's: the weights against bf16 rows on the BF16 tensor cores (cuBLAS, FP32
+// accumulation) from the matrix's values written out as bf16 for the call (an NVFP4 matrix's exact, its tensor scale applied
+// to the sums; a Q8 matrix's the values its decode window multiplies by, no tensor scale).
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
-    bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
+    if ((size_t) (w.rows * w.K) > wb_n_) throw std::runtime_error("museglimmer prompt: a matrix larger than the prompt path's bf16 weights");
+    if (w.q8()) bk::wgemm::q8_to_bf16(w.w, w.rows, w.K, wb_, st);
+    else bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
+    const float* alpha = w.q8() ? one_ : w.scale;
     const uint16_t* wb = wb_;
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
     cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
     if (main_bits_) {   // [split] a later card: the main card's algorithm
-        if (!main_bits_->gemm(w.rows, rows, w.K, w.scale, wb, act, zero_, y, ld, blas_ws_, kBlasWorkspace, st))
+        if (!main_bits_->gemm(w.rows, rows, w.K, alpha, wb, act, zero_, y, ld, blas_ws_, kBlasWorkspace, st))
             throw std::runtime_error("museglimmer prompt: the main card's cuBLAS algorithm does not run on this card");
         return;
     }
-    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) w.rows, rows, (int) w.K, w.scale, wb, CUDA_R_16BF,
+    const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) w.rows, rows, (int) w.K, alpha, wb, CUDA_R_16BF,
                                           (int) w.K, act, CUDA_R_16BF, (int) w.K, zero_, y, CUDA_R_32F, (int) ld,
                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
+}
+
+/// A Q8_0 matrix's fp16 block scales (the planes' [rows][K / 32] after the codes) transposed into `into` for the W8A8 GEMM.
+const uint16_t* PromptPath::q8_scales_t(const Mat& w, void* into, cudaStream_t st) {
+    pq8::transpose_scales(reinterpret_cast<const uint16_t*>(w.w + (uint64_t) w.rows * w.K), w.rows, w.K, static_cast<uint16_t*>(into), st);
+    return static_cast<const uint16_t*>(into);
+}
+
+// A Q8_0 pack's layers (forward's order and attention): the activations bf16 rows from the same packs the decode window's
+// products read (norm_pack, pack), the MLP's gate and up in fp32 and their SwiGLU rounded once to the down product's bf16 rows.
+// Every product is either W8A8 (the default: the bf16 rows quantized per 32 values to int8 planes, int8 tensor cores over the
+// weights' own codes and block scales, fp32 sums) or v1 (cuBLAS over the weights' bf16 values, fp32 accumulation).
+void PromptPath::forward_q8(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
+                            cudaStream_t st, bool paced) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const int E = g.n_embd;
+    const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
+    const auto attn_input = [&](int l) { wg::norm_pack(x_, m.layer(l).attn_norm, g.rms_eps, E, rows, ab_, nullptr, st); };
+    const bool i8 = q8_int8_ && a8_;
+    // a product of the bf16 rows `act` (K values a row) into y [rows][ld]
+    const auto prod = [&](const Mat& w, float* y, int64_t ld, const uint16_t* act) {
+        if (!i8) return product(w, y, ld, act, rows, st);
+        const uint16_t* sc = q8_scales_t(w, sct_[0], st);
+        pq8::quantize_h(act, true, rows, w.K, w.K, a8_, st);
+        pq8::gemm(reinterpret_cast<const int8_t*>(w.w), sc, w.rows, w.K, a8_, rows, y, ld, pq8::Epilogue::Store, st);
+    };
+    if (l0 == 0) attn_input(0);
+    constexpr int kSlice = 4;
+    for (int l = l0; l < l1; ++l) {
+        if (paced && l % kSlice == 0) {
+            const int i = l / kSlice;
+            if (i >= 2) cudaEventSynchronize(pace_[i % 2]);
+            model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
+        }
+        const LayerWeights& w = m.layer(l);
+        const LayerShape& s = w.sh;
+        prod(w.qgkv, qg_, QG, ab_);
+        Prep p;
+        p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+        p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
+        p.q_out = qp_;
+        p.kv.c[0] = caches[(size_t) l];
+        attn_prep(p, rows, st);
+        AttnPrompt a;
+        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
+        a.out = att_;
+        attn_prompt(a, rows, st);
+        wg::pack(att_, qd, qd, rows, ab_, st);
+        prod(w.o, tmp_, E, ab_);
+        add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+        wg::norm_pack(x_, w.ffn_norm, g.rms_eps, E, rows, ab_, nullptr, st);
+        if (i8) {   // gate and up share their input rows: quantized once, one launch
+            pq8::quantize_h(ab_, true, rows, E, E, a8_, st);
+            const pq8::Segment seg[2] = {{reinterpret_cast<const int8_t*>(w.gate.w), w.gate.rows, q8_scales_t(w.gate, sct_[0], st), gf_, F},
+                                         {reinterpret_cast<const int8_t*>(w.up.w), w.up.rows, q8_scales_t(w.up, sct_[1], st), uf_, F}};
+            pq8::gemm_segmented(seg, 2, E, a8_, rows, pq8::Epilogue::Store, st);
+        } else {
+            prod(w.gate, gf_, F, ab_);
+            prod(w.up, uf_, F, ab_);
+        }
+        swiglu_bf16(gf_, uf_, (int64_t) rows * F, hb_, st);
+        prod(w.down, mlp_, E, hb_);
+        FfnEnd fe;
+        fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+        ffn_end(fe, rows, E, st);
+        if (l + 1 < g.n_layers) attn_input(l + 1);
+        for (int j = 0; j < kTaps; ++j)
+            if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
+        if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+    }
 }
 
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
                          cudaStream_t st, bool paced) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
+    if (g.q8) return forward_q8(l0, l1, rows, pos0, pos, caches, st, paced);
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end

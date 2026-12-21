@@ -28,12 +28,22 @@ constexpr int kChunk = 2048;
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
 
-/// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale.
+/// A matrix [rows][K] of the pack in the format its tensor is stored in: NVFP4 in planes (kernels/nvfp4_planes.hpp) with its
+/// device FP32 tensor scale, or Q8_0 as Q8 planes (window_gemm.hpp: int8 codes, then fp16 scales per 32 values; no tensor scale).
 struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
+    kernels::wgemm::Format fmt = kernels::wgemm::Format::Nvfp4;
+    bool q8() const { return fmt == kernels::wgemm::Format::Q8; }
 };
+
+/// The rows of `em`'s table for `tokens`, each normed (`norm`) or as the table holds it: embed_rows over an NVFP4 table,
+/// embed_rows_q8 over a Q8 one.
+inline void embed_mat(const Mat& em, const int32_t* tokens, int rows, int width, float eps, float* out, void* stream, bool norm = true) {
+    if (em.q8()) embed_rows_q8(em.w, em.rows, tokens, rows, width, eps, out, stream, norm);
+    else embed_rows(em.w, em.scale, em.rows, tokens, rows, width, eps, out, stream, norm);
+}
 
 struct LayerWeights {
     LayerShape sh;
@@ -106,6 +116,10 @@ private:
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
+    /// small_f32 of a tensor a pack may lack (the NVFP4 release's static activation scales): null with no error when absent.
+    float* small_f32_opt(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
+    /// After the file reads: every Q8_0 matrix's ggml blocks (as the file holds them) laid out as Q8 planes in place.
+    bool q8_to_planes(std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
@@ -129,6 +143,7 @@ private:
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
+    std::vector<std::pair<Mat*, int>> q8_todo_;   ///< Q8_0 matrices still as ggml blocks, and their device
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card

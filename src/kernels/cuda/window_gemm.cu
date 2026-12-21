@@ -269,10 +269,10 @@ int f8_warps(const Call& c) {
 
 const Kernel& kernel_for(const Call& c, int nt) {
     const bool swiglu = c.epi == Epilogue::SwiGLU;
-    if (c.fmt != Format::Nvfp4 && swiglu) refuse("an FP8 or BF16 SwiGLU pair", c);
+    if ((c.fmt == Format::F8 || c.fmt == Format::Bf16) && swiglu) refuse("an FP8 or BF16 SwiGLU pair", c);
     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);
     if (c.fmt == Format::Bf16) return detail::bf16(nt);
-    if (c.fmt == Format::Q8) return detail::q8(nt);
+    if (c.fmt == Format::Q8) return swiglu ? detail::q8_swiglu(nt) : detail::q8(nt);
     return swiglu ? detail::nvfp4_swiglu() : detail::nvfp4();
 }
 
@@ -391,7 +391,37 @@ __global__ void q8_planes_kernel(const uint8_t* __restrict__ src, int64_t rows, 
     sc[1] = blk[1];
 }
 
+// one thread per 8 values of a row: the codes' bf16 products with their block's scale, as window_gemm.cuh's Q8 path forms them
+// (the scale fp16 -> bf16, the code exact in bf16, one bf16 multiply: the product of two 8-bit mantissas is exact in fp32, so
+// the one rounding to bf16 is the multiply's)
+__global__ void q8_to_bf16_kernel(const uint8_t* __restrict__ planes, int64_t rows, int64_t K, uint16_t* __restrict__ out) {
+    const int64_t per_row = K / 8, i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * per_row) return;
+    const int64_t r = i / per_row, k = (i - r * per_row) * 8;
+    const __half* sc = (const __half*) (planes + rows * K) + r * (K / 32) + (k >> 5);
+    const float s = __bfloat162float(__float2bfloat16_rn(__half2float(*sc)));
+    const int2 raw = *reinterpret_cast<const int2*>(planes + r * K + k);
+    const int8_t* cb = reinterpret_cast<const int8_t*>(&raw);
+    uint4 v;
+    uint32_t* o = reinterpret_cast<uint32_t*>(&v);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint16_t lo = __bfloat16_as_ushort(__float2bfloat16_rn((float) cb[2 * j] * s));
+        const uint16_t hi = __bfloat16_as_ushort(__float2bfloat16_rn((float) cb[2 * j + 1] * s));
+        o[j] = (uint32_t) lo | ((uint32_t) hi << 16);
+    }
+    *reinterpret_cast<uint4*>(out + r * K + k) = v;
+}
+
 }  // namespace
+
+void q8_to_bf16(const void* planes, int64_t rows, int64_t K, uint16_t* out, void* stream) {
+    if (K % 32 != 0) refuse("Q8 planes of K not a multiple of 32", Call{});
+    if (rows <= 0) return;
+    const int64_t n = rows * (K / 8);
+    q8_to_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint8_t*) planes, rows, K, out);
+    check("window gemm: q8 to bf16");
+}
 
 void q8_planes(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream) {
     if (K % 32 != 0) refuse("Q8 planes of K not a multiple of 32", Call{});

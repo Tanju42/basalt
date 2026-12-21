@@ -105,7 +105,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
 
 void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
     wg::Call c;
-    c.fmt = wg::Format::Nvfp4;
+    c.fmt = m.fmt;
     c.K = m.K;
     c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
     c.n = 1;
@@ -113,15 +113,15 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
 }
 
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
-// head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
-// weights against bf16 activations (A16).
+// head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the pack's weights (the
+// release's NVFP4, or a Q8_0 pack's Q8) against bf16 activations (A16).
 void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
     bk::PdlScope pdl(true, true);
     const Mat& em = m_.embedding();
-    embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
+    embed_mat(em, tok, rows, E, g_.rms_eps, x.x, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
     if (head <= 0) return;
@@ -168,7 +168,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         // the MLP: gate and up in one call, their SwiGLU out as the down product's bf16 rows
         {
             wg::Call c;
-            c.fmt = wg::Format::Nvfp4;
+            c.fmt = w.gate.fmt;
             c.K = E;
             c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
             c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
