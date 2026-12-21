@@ -13,6 +13,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -177,6 +178,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         const core::OnDevice on(d);
         cudaFree(p);
     }
+    if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -381,6 +383,58 @@ bool MuseGlimmerModel::q8_to_planes(std::string& err) {
     return true;
 }
 
+bool MuseGlimmerModel::embedding_host(int64_t rows, int64_t K, core::LoadPlan& reads, int file, std::string& err) {
+    namespace nvfp4p = basalt::kernels::nvfp4p;
+    const TensorRef* t = pack_.find("token_embd.weight");
+    const bool shaped = t && t->shape.size() == 2 && (int64_t) t->shape[0] == K && (int64_t) t->shape[1] == rows;
+    const bool q8 = shaped && t->type == kTypeQ8_0 && ggml_bytes(t->type, rows, K) != 0 && t->bytes == ggml_bytes(t->type, rows, K);
+    const bool fp4 = shaped && t->type == kTypeNvfp4Planes && t->bytes == (uint64_t) nvfp4p::bytes(rows, K) && nvfp4p::fits(rows, K);
+    if (!q8 && !fp4) return mat("token_embd", rows, K, reads, file, embd_, err);
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    core::MappedTable table;
+    if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt museglimmer", "the token embedding", [&](uint64_t b) { return device_buf(b); }, table, err))
+        return false;
+    embd_.w = static_cast<const uint8_t*>(table.dev);
+    embd_.rows = rows;
+    embd_.K = K;
+    embd_.scale = nullptr;
+    embd_.fmt = q8 ? kernels::wgemm::Format::Q8 : kernels::wgemm::Format::Nvfp4;
+    if (table.host) {
+        embd_host_ = table.host;
+        embd_host_bytes_ = t->bytes;
+        if (q8) {
+            embd_stage_.reset(new uint8_t[t->bytes]);
+            it.host = embd_stage_.get();
+            reads.after_reads([this, rows, K](std::string&) {
+                const int64_t nb = K / 32;
+                uint8_t* const dst = static_cast<uint8_t*>(embd_host_);
+                const uint8_t* const src = embd_stage_.get();
+                for (int64_t r = 0; r < rows; ++r)
+                    for (int64_t b = 0; b < nb; ++b) {
+                        const uint8_t* blk = src + (r * nb + b) * 34;
+                        std::memcpy(dst + r * K + b * 32, blk + 2, 32);
+                        std::memcpy(dst + rows * K + (r * nb + b) * 2, blk, 2);
+                    }
+                embd_stage_.reset();
+                return true;
+            });
+        }
+        reads.add(it);
+    } else {
+        weight_bytes_ += t->bytes;
+        reads.add(it);
+        if (q8) q8_todo_.push_back({&embd_, load_dev_});
+    }
+    if (fp4) {
+        embd_.scale = small_f32("token_embd.scale", reads, file, err);
+        return embd_.scale != nullptr;
+    }
+    return true;
+}
+
 uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions);
 
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions) {
@@ -423,7 +477,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
-    if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+    if (!embedding_host(Vr, E, reads, file, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
     if (embd_.q6k()) return fail("token_embd.weight is Q6_K: the embedding rows are read as NVFP4 or Q8_0 only");
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
@@ -593,10 +647,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                           (double) (free_b - one_conv) / (double) kMiB, (double) free_b / (double) kMiB,
                           ctx < want ? " (auto-fit below the requested ceiling)" : "");
     }
-    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card as the pack stores them (projections, embedding "
-                      "and head); context %lld x %llu sessions, %s KV",
-                      (double) weight_bytes_ / (double) kGiB, g.q6k ? "Q8_0 + Q6_K" : g.q8 ? "Q8_0" : "NVFP4", (long long) ctx_,
-                      (unsigned long long) n_sess, kv_name(kv_));
+    const std::string host_note = embd_host_ ? ", " + std::to_string((double) embd_host_bytes_ / (double) kGiB).substr(0, 4) + " GiB of token embedding in page-locked RAM" : "";
+    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card as the pack stores them (projections%s and head)%s; "
+                      "context %lld x %llu sessions, %s KV",
+                      (double) weight_bytes_ / (double) kGiB, g.q6k ? "Q8_0 + Q6_K" : g.q8 ? "Q8_0" : "NVFP4", embd_host_ ? "" : ", embedding",
+                      host_note.c_str(), (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
     return {};
 }
 

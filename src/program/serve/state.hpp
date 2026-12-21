@@ -556,6 +556,7 @@ public:
     };
     std::vector<BSlot> bs{};
     int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)
+    int64_t beside_leftover = 0;
     bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
     // ---- the slots: the slots' rounds (batch_round.cpp), the same for every model
     /// The session slot `b` decodes in.

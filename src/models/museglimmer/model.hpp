@@ -23,7 +23,7 @@ namespace basalt::models::museglimmer {
 
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
-constexpr int kChunk = 2048;
+constexpr int kChunk = 1024;
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
@@ -101,6 +101,7 @@ public:
     /// Each layer's projection bytes on the card (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
+    uint64_t host_embedding_bytes() const { return embd_host_bytes_; }
     int window_rows() const { return museglimmer::window_rows(sessions()); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
@@ -130,6 +131,7 @@ private:
     float* small_f32_opt(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     /// After the file reads: every Q8_0 matrix's ggml blocks (as the file holds them) laid out as Q8 planes in place.
     bool q8_to_planes(std::string& err);
+    bool embedding_host(int64_t rows, int64_t K, core::LoadPlan& reads, int file, std::string& err);
     // drafter_load.cpp
     bool load_drafter(core::LoadPlan& reads, int file, std::string& err);
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
@@ -153,6 +155,9 @@ private:
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
+    void* embd_host_ = nullptr;
+    uint64_t embd_host_bytes_ = 0;
+    std::unique_ptr<uint8_t[]> embd_stage_;
     std::vector<std::pair<Mat*, int>> q8_todo_;   ///< Q8_0 matrices still as ggml blocks, and their device
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;

@@ -403,7 +403,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     } release;
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
     auto& credit = basalt::model::beside_credit();
-    credit.store(basalt::model::step_tokens(rt_.last_round_rows));
+    credit.store(rt_.beside_leftover > 0 ? rt_.beside_leftover : basalt::model::step_tokens(rt_.last_round_rows));
     basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
         if (!failed && rt_.read_window_ready()) {
@@ -423,6 +423,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
         }
     }
     worker.join();
+    rt_.beside_leftover = std::min(credit.load(), basalt::model::step_tokens(rt_.last_round_rows));
     credit.store(0);
     if (const int64_t k = reached.load(); k >= 0) runtime_.pp_reached = std::max(runtime_.pp_reached, k);
     return res;
