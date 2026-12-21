@@ -64,6 +64,10 @@ struct Shared {
     wg::Workspace ws;                                                    // the products' split-K sums
     float* attn_scr = nullptr;
     float* hraw = nullptr;                                               // the head's rows [R][vocab rows]
+    // a pack with Q6_K matrices (its decode products run native_mmvq over Q8_1 rows; geo.q6k), else null:
+    void* xq = nullptr;                                                  // a product's activations as Q8_1 blocks [R][K / 32] (36 bytes each)
+    float* yc = nullptr;                                                 // a product's rows before they go to a wider row stride [R][rows]
+    float *gf = nullptr, *uf = nullptr;                                  // an MLP's gate and up (fp32) when they cannot run as one SwiGLU call [R][n_ff]
     float* blog = nullptr;                                               // a batch's logits [R][V]
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
@@ -78,6 +82,11 @@ struct Shared {
     ~Shared();
     bool init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head = true);
 };
+
+/// One product of the pack's matrix `m` (any of its formats) against the bf16 rows `act` ([rows][K], dense): y[t * ld_y + r].
+/// A window kernel (NVFP4, Q8) or, for a Q6_K matrix, native_mmvq over the rows' Q8_1 blocks (x's scratch); the bits of a row
+/// do not depend on the rows beside it for either.
+void mat_product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
 
 class Session final : public model::BatchSession {
 public:
@@ -199,6 +208,10 @@ private:
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
+    /// A layer's attention projections (q, gate, k, v rows into x.qg) and its MLP's gate and up (their SwiGLU as bf16 rows
+    /// into x.act_h): a pack's layer may hold Q8_0 and Q6_K matrices side by side (each runs its own type's kernel)
+    void attn_products(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
+    void gate_up(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
     void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st

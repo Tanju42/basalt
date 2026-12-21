@@ -25,6 +25,9 @@ enum class Format {
     Bf16,    // [rows][K]
     Q8,      // Q8_0 in planes: int8 codes [rows][K], then fp16 scales [rows][K / 32] (q8_planes); a code times its scale
              // rounds to bf16
+    Q6K,     // Q6_K in ggml's 210-byte blocks as the file holds them: NOT a window kernel (wgemm::gemm refuses it); the
+             // model's decode products run it on native_mmvq (native_q6_k_mmvq) over Q8_1 rows, its prompt products
+             // dequantize it to bf16 (dequant_bf16) for cuBLAS
 };
 
 /// Q8_0 blocks (rows x K, ggml's 34-byte blocks) into Q8 planes, the same bytes, `planes` distinct from `blocks`.

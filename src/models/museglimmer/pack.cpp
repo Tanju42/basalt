@@ -118,9 +118,13 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
     }
-    // a Q8_0 pack (tools/convert/gguf_museglimmer.py): the projections are ggml type 8 (the loader checks every matrix's own type)
-    constexpr int kTypeQ8_0 = 8;
-    if (const TensorRef* t = p.find("blk.0.ffn_gate.weight")) g.q8 = t->type == kTypeQ8_0;
+    // a ggml pack (tools/convert/gguf_museglimmer.py): the projections are ggml types 8 (Q8_0) or 14 (Q6_K; the UD-Q6_K_XL mix has
+    // both, a layer's matrices each their own); the loader checks every matrix's own type. An NVFP4 pack's are type 45.
+    constexpr int kTypeQ8_0 = 8, kTypeQ6_K = 14;
+    if (const TensorRef* t = p.find("blk.0.ffn_gate.weight")) g.q8 = t->type == kTypeQ8_0 || t->type == kTypeQ6_K;
+    if (g.q8)
+        for (const auto& [name, t] : p.tensors)
+            if (t.type == kTypeQ6_K && (name.rfind("blk.", 0) == 0 || name == "output.weight" || name == "token_embd.weight")) g.q6k = true;
     return true;
 }
 

@@ -49,6 +49,9 @@ long native_mmvq_mma_launches();
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
                           void* stream);
 
+// native_quantize_q8_1 over BF16 rows (bf16 bits, widened exactly): the Q8_1 blocks of those fp32 values, the same bits.
+void native_quantize_q8_1_bf16(const uint16_t* x, void* x_q8_1, int n_in, int ncols, void* stream);
+
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);
 

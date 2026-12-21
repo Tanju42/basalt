@@ -29,7 +29,9 @@ struct Geometry {
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
-    bool q8 = false;                              ///< the text matrices are Q8_0 (type 8: ggml's blocks, laid out as Q8 planes at load)
+    bool q8 = false;                              ///< a ggml pack (Q8_0, or the UD mix of Q8_0 and Q6_K): not the release's NVFP4. A Q8_0
+                                                  ///< matrix (type 8) is laid out as Q8 planes at load, a Q6_K one (type 14) stays in ggml's blocks
+    bool q6k = false;                             ///< some text matrix (or the head) is Q6_K: the Q6_K products' scratch is allocated
 
     /// Layer l's attention shape: a window layer rotates every pair, a global layer none.
     LayerShape shape(int l) const {
@@ -42,7 +44,7 @@ struct Geometry {
         s.window = w ? window : 0;
         return s;
     }
-    /// The vocabulary's rows as the embedding and head hold them: an NVFP4 pack pads to whole 128-row tiles, a Q8_0 pack holds
+    /// The vocabulary's rows as the embedding and head hold them: an NVFP4 pack pads to whole 128-row tiles, a ggml pack holds
     /// exactly the vocabulary's rows (the GGUF's).
     int64_t vocab_rows() const { return q8 ? (int64_t) n_vocab : ((int64_t) n_vocab + 127) / 128 * 128; }
 };

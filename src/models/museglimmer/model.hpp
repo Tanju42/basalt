@@ -29,13 +29,15 @@ constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
 
 /// A matrix [rows][K] of the pack in the format its tensor is stored in: NVFP4 in planes (kernels/nvfp4_planes.hpp) with its
-/// device FP32 tensor scale, or Q8_0 as Q8 planes (window_gemm.hpp: int8 codes, then fp16 scales per 32 values; no tensor scale).
+/// device FP32 tensor scale, Q8_0 as Q8 planes (window_gemm.hpp: int8 codes, then fp16 scales per 32 values; no tensor scale), or
+/// Q6_K in ggml's 210-byte blocks as the file holds them (no tensor scale).
 struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
     kernels::wgemm::Format fmt = kernels::wgemm::Format::Nvfp4;
     bool q8() const { return fmt == kernels::wgemm::Format::Q8; }
+    bool q6k() const { return fmt == kernels::wgemm::Format::Q6K; }
 };
 
 /// The rows of `em`'s table for `tokens`, each normed (`norm`) or as the table holds it: embed_rows over an NVFP4 table,
@@ -52,6 +54,11 @@ struct LayerWeights {
     /// of the layer before, whose ffn_end applies it)
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
+    /// A pack with the four attention tensors apart (attn_q, attn_gate, attn_k, attn_v: the UD-Q6_K_XL mix, each its own type)
+    /// whose four are not all one type keeps them apart here (attn_split); one of a single type is stacked into `qgkv` at load
+    /// (the blocks' rows one after another), so the stacked products run as for a pack that stores `attn_qgkv`.
+    Mat aq, ag, ak, av;
+    bool attn_split = false;
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
     const float *in_gate_up = nullptr, *in_down = nullptr;
@@ -77,8 +84,8 @@ public:
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
     const LayerWeights& layer(int l) const { return layers_[(size_t) l]; }
-    const Mat& embedding() const { return embd_; }            ///< NVFP4 [vocab_rows][n_embd]
-    const Mat& head() const { return head_; }                 ///< NVFP4 [vocab_rows][n_embd]
+    const Mat& embedding() const { return embd_; }            ///< NVFP4 or Q8_0 [vocab_rows][n_embd]
+    const Mat& head() const { return head_; }                 ///< NVFP4, Q8_0 or Q6_K [vocab_rows][n_embd]
     const float* output_norm() const { return output_norm_; }
     KvType kv_type() const { return kv_; }
     /// The format layer `l`'s cells take (kernels.hpp layer_kv: --kv nvfp4 keeps the window layers fp16).
@@ -115,6 +122,9 @@ public:
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
     bool mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err);
+    /// The four attention tensors (blk.N.attn_q/gate/k/v) of one type read into one buffer as one stacked matrix.
+    bool mat_stacked(const std::string (&names)[4], const int64_t (&rows)[4], int64_t K, core::LoadPlan& reads, int file, Mat& m,
+                     std::string& err);
     float* small_f32(const std::string& name, core::LoadPlan& reads, int file, std::string& err);
     /// small_f32 of a tensor a pack may lack (the NVFP4 release's static activation scales): null with no error when absent.
     float* small_f32_opt(const std::string& name, core::LoadPlan& reads, int file, std::string& err);

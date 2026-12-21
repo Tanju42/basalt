@@ -35,6 +35,7 @@ constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
 constexpr int kTypeQ8_0 = 8;   // ggml's block_q8_0: 34 bytes per 32 values (an fp16 scale, 32 int8 codes)
+constexpr int kTypeQ6_K = 14;  // ggml's block_q6_K: 210 bytes per 256 values (128 low and 64 high bit bytes, 16 int8 scales, an fp16 scale)
 constexpr uint64_t kCardSpare = (uint64_t) models::kMuseglimmerReserve.mib * kMiB;   // the default reserve
 
 // --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
@@ -124,6 +125,20 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets) {
         wg::workspace_need(x, p, t);
         partial = std::max(partial, p);
         tickets = std::max(tickets, t);
+    }
+    if (g.q8) {   // a ggml pack's attention may be apart (the UD mix, session_forward.cpp): the Q8_0 ones of a layer in one call
+        const int64_t F = g.n_ff;   // (a gate or up of one type apart from the other's, run alone: one matrix of F rows)
+        const int64_t sets[][3] = {{qd, 0, 0}, {kd, 0, 0}, {qd, qd, 0}, {qd, kd, 0}, {kd, kd, 0}, {qd, qd, kd}, {qd, kd, kd}, {F, 0, 0}};
+        for (const auto& set : sets) {
+            wg::Call a;
+            a.fmt = wg::Format::Q8;
+            a.K = E;
+            for (int i = 0; i < 3 && set[i] > 0; ++i) a.m[i].rows = set[i], a.n = i + 1;
+            size_t p = 0, t = 0;
+            wg::workspace_need(a, p, t);
+            partial = std::max(partial, p);
+            tickets = std::max(tickets, t);
+        }
     }
     wg::Call h;   // the head
     h.fmt = tf;
@@ -227,15 +242,23 @@ float* MuseGlimmerModel::small_f32_opt(const std::string& name, core::LoadPlan& 
     return small_f32(name, reads, file, err);
 }
 
+// The bytes a ggml matrix [rows][K] takes in the pack (0: the type is not one this engine runs, or K is not whole blocks).
+static uint64_t ggml_bytes(int type, int64_t rows, int64_t K) {
+    if (type == kTypeQ8_0) return K % 32 == 0 ? (uint64_t) (rows * (K / 32) * 34) : 0;
+    if (type == kTypeQ6_K) return K % 256 == 0 ? (uint64_t) (rows * (K / 256) * 210) : 0;
+    return 0;
+}
+
 bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
     const bool shaped = t && t->shape.size() == 2 && (int64_t) t->shape[0] == K && (int64_t) t->shape[1] == rows;
-    // the tensor's own type picks the matrix's format: NVFP4 planes (the release's) or Q8_0 blocks (a Q8_0 pack: the GGUF's)
-    const bool q8 = t && t->type == kTypeQ8_0;
-    if (!shaped || !(q8 ? K % 32 == 0 && t->bytes == (uint64_t) (rows * (K / 32) * 34)
-                        : t->type == kTypeNvfp4Planes && t->bytes == (uint64_t) nvfp4p::bytes(rows, K) && nvfp4p::fits(rows, K))) {
-        err = name + ".weight" + (t ? " is not NVFP4_PLANES or Q8_0 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    // the tensor's own type picks the matrix's format: NVFP4 planes (the release's), or ggml blocks (a ggml pack's: Q8_0, or
+    // Q6_K in the UD mix)
+    const bool ggml = t && (t->type == kTypeQ8_0 || t->type == kTypeQ6_K);
+    if (!shaped || !(ggml ? ggml_bytes(t->type, rows, K) != 0 && t->bytes == ggml_bytes(t->type, rows, K)
+                          : t->type == kTypeNvfp4Planes && t->bytes == (uint64_t) nvfp4p::bytes(rows, K) && nvfp4p::fits(rows, K))) {
+        err = name + ".weight" + (t ? " is not NVFP4_PLANES, Q8_0 or Q6_K [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
     void* p = device_buf(t->bytes);
@@ -254,15 +277,67 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     m.rows = rows;
     m.K = K;
     weight_bytes_ += t->bytes;
-    if (q8) {   // laid out as planes once the reads have landed (q8_to_planes); the scales are in them, no tensor scale
-        m.fmt = kernels::wgemm::Format::Q8;
-        m.scale = nullptr;
+    if (ggml) {
+        m.scale = nullptr;   // no tensor scale
+        if (t->type == kTypeQ6_K) {   // stays in ggml's blocks: native_mmvq reads them, dequant_bf16 writes them as bf16 for the prompt
+            m.fmt = kernels::wgemm::Format::Q6K;
+            return true;
+        }
+        m.fmt = kernels::wgemm::Format::Q8;   // laid out as planes once the reads have landed (q8_to_planes); the scales are in them
         q8_todo_.push_back({&m, load_dev_});
         return true;
     }
     m.fmt = kernels::wgemm::Format::Nvfp4;
     m.scale = small_f32(name + ".scale", reads, file, err);
     return m.scale != nullptr;
+}
+
+// The four attention tensors of one ggml type (rows[i] x K each) read one after another into one buffer: the ggml blocks of a
+// stacked [sum rows][K] matrix are exactly their rows one after another, so the stacked Q8 planes (q8_to_planes) or Q6_K blocks
+// are those of a pack that stores the stack.
+bool MuseGlimmerModel::mat_stacked(const std::string (&names)[4], const int64_t (&rows)[4], int64_t K, core::LoadPlan& reads, int file,
+                                   Mat& m, std::string& err) {
+    const TensorRef* t[4];
+    uint64_t total = 0;
+    int64_t all = 0;
+    for (int i = 0; i < 4; ++i) {
+        t[i] = pack_.find(names[i] + ".weight");
+        const bool shaped = t[i] && t[i]->shape.size() == 2 && (int64_t) t[i]->shape[0] == K && (int64_t) t[i]->shape[1] == rows[i];
+        if (!shaped || t[i]->type != t[0]->type || ggml_bytes(t[i]->type, rows[i], K) == 0 || t[i]->bytes != ggml_bytes(t[i]->type, rows[i], K)) {
+            err = names[i] + ".weight" + (t[i] ? " is not a Q8_0 or Q6_K [" + std::to_string(rows[i]) + "][" + std::to_string(K) + "] of the type of the stack's first" : " is missing");
+            return false;
+        }
+        total += t[i]->bytes;
+        all += rows[i];
+    }
+    void* p = device_buf(total);
+    if (!p) {
+        err = "out of device memory loading " + names[0];
+        return false;
+    }
+    uint64_t at = 0;
+    for (int i = 0; i < 4; ++i) {
+        core::LoadItem it;
+        it.file = file;
+        it.off = t[i]->offset;
+        it.bytes = t[i]->bytes;
+        it.dev = static_cast<uint8_t*>(p) + at;
+        it.device = load_dev_;
+        reads.add(it);
+        at += t[i]->bytes;
+    }
+    m.w = static_cast<uint8_t*>(p);
+    m.rows = all;
+    m.K = K;
+    m.scale = nullptr;
+    weight_bytes_ += total;
+    if (t[0]->type == kTypeQ6_K) {
+        m.fmt = kernels::wgemm::Format::Q6K;
+    } else {
+        m.fmt = kernels::wgemm::Format::Q8;
+        q8_todo_.push_back({&m, load_dev_});
+    }
+    return true;
 }
 
 // The Q8_0 matrices as the file holds them (ggml's 34-byte blocks) to Q8 planes (the window products' format): each through a
@@ -349,6 +424,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
     if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+    if (embd_.q6k()) return fail("token_embd.weight is Q6_K: the embedding rows are read as NVFP4 or Q8_0 only");
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
@@ -379,7 +455,30 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         load_dev_ = device_of(card_of(l));
         w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
         const uint64_t before = weight_bytes_;
-        if (!mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, err) || !mat(b + "attn_output", E, qd, reads, file, w.o, err) ||
+        // the attention's four projections: stacked in the pack (attn_qgkv: the release's and a Q8_0-only pack's), or four tensors
+        // (attn_q, attn_gate, attn_k, attn_v: the UD mix, each its own type): of one type they are read into one stacked
+        // matrix, else each keeps its own format (attn_split)
+        bool attn_ok = false;
+        if (pack_.find(b + "attn_qgkv.weight")) {
+            attn_ok = mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, err);
+        } else {
+            const std::string an[4] = {b + "attn_q", b + "attn_gate", b + "attn_k", b + "attn_v"};
+            const int64_t ar[4] = {qd, qd, kd, kd};
+            const TensorRef* t0 = pack_.find(an[0] + ".weight");
+            bool same = t0 != nullptr;
+            for (int i = 1; i < 4 && same; ++i) {
+                const TensorRef* ti = pack_.find(an[i] + ".weight");
+                same = ti && ti->type == t0->type;
+            }
+            if (same) {
+                attn_ok = mat_stacked(an, ar, E, reads, file, w.qgkv, err);
+            } else {
+                w.attn_split = true;
+                attn_ok = mat(an[0], ar[0], E, reads, file, w.aq, err) && mat(an[1], ar[1], E, reads, file, w.ag, err) &&
+                          mat(an[2], ar[2], E, reads, file, w.ak, err) && mat(an[3], ar[3], E, reads, file, w.av, err);
+            }
+        }
+        if (!attn_ok || !mat(b + "attn_output", E, qd, reads, file, w.o, err) ||
             !mat(b + "ffn_gate", g.n_ff, E, reads, file, w.gate, err) || !mat(b + "ffn_up", g.n_ff, E, reads, file, w.up, err) ||
             !mat(b + "ffn_down", E, g.n_ff, reads, file, w.down, err))
             return fail(err);
@@ -394,7 +493,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             return fail(err);
         // the release's static activation scales feed the NVFP4 prompt path's W4A4 MLP: a Q8_0 pack has none (its prompt path
         // runs BF16 products), and an NVFP4 projection without them is refused
-        if (w.gate.q8()) {
+        if (g.q8) {
             w.in_gate_up = w.in_down = nullptr;
         } else if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err)) ||
                    !(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err))) {
@@ -455,9 +554,10 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         return {model::Status::Error, e};
     floor_extras_ = {laid[0].extra};
     ctx_ = want;
-    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of NVFP4 on the card as the release stores them (projections, embedding "
+    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card as the pack stores them (projections, embedding "
                       "and head); context %lld x %llu sessions, %s KV",
-                      (double) weight_bytes_ / (double) kGiB, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
+                      (double) weight_bytes_ / (double) kGiB, g.q6k ? "Q8_0 + Q6_K" : g.q8 ? "Q8_0" : "NVFP4", (long long) ctx_,
+                      (unsigned long long) n_sess, kv_name(kv_));
     return {};
 }
 

@@ -25,6 +25,12 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.act_h = a(wg::act_bytes(g.n_ff));
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
     s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
+    if (g.q6k) {   // the Q6_K products' scratch (session_forward.cpp: mat_product, gate_up)
+        const int64_t K = std::max<int64_t>({E, qd, (int64_t) g.n_ff}), rows = std::max<int64_t>({qd, (int64_t) g.n_kv * g.hd});
+        s.xq = a((size_t) R * (size_t) (K / 32) * 36);
+        s.yc = f(R * rows);
+        s.gf = f(R * g.n_ff), s.uf = f(R * g.n_ff);
+    }
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);

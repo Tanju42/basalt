@@ -3,6 +3,7 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/model/beside.hpp"
+#include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
@@ -56,6 +57,9 @@ void PromptPath::layout(Carve& c, const Geometry& g) {
     gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
     // the drafter's matrices (its fc blocks [E][E] the largest); a Q8_0 pack's v1 products: its gate and down (the int8 path needs none)
     wb_n_ = g.q8 && q8_prefill_mode() != Q8Prefill::Int8 ? F * E : g.draft.layers > 0 ? E * E : 0;
+    // a Q6_K matrix has no int8 path: every product of one is v1's, over the matrix written out as bf16 (the largest: n_ff x n_embd,
+    // or the stacked attention's if one pack holds those as Q6_K)
+    if (g.q6k) wb_n_ = std::max({wb_n_, F * E, (2 * qd + 2 * kd) * E, E * qd});
     wb_ = c.take<uint16_t>(wb_n_);
     blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
     zero_ = c.take<float>(1);
@@ -216,8 +220,9 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
 void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st) {
     if ((size_t) (w.rows * w.K) > wb_n_) throw std::runtime_error("museglimmer prompt: a matrix larger than the prompt path's bf16 weights");
     if (w.q8()) bk::wgemm::q8_to_bf16(w.w, w.rows, w.K, wb_, st);
+    else if (w.q6k()) bk::dequant_bf16(14, w.w, 0, w.rows, w.K, wb_, st);
     else bk::nvfp4p::to_bf16(w.w, w.rows, w.K, wb_, st);
-    const float* alpha = w.q8() ? one_ : w.scale;
+    const float* alpha = w.q8() || w.q6k() ? one_ : w.scale;
     const uint16_t* wb = wb_;
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
@@ -252,10 +257,11 @@ void PromptPath::forward_q8(int l0, int l1, int rows, int64_t pos0, const int32_
     const auto attn_input = [&](int l) { wg::norm_pack(x_, m.layer(l).attn_norm, g.rms_eps, E, rows, ab_, nullptr, st); };
     const bool i8 = q8_int8_ && a8_;
     // a product of the bf16 rows `act` (K values a row) into y [rows][ld]
-    const auto prod = [&](const Mat& w, float* y, int64_t ld, const uint16_t* act) {
-        if (!i8) return product(w, y, ld, act, rows, st);
+    // (`quantized`: a8_ already holds `act`'s int8 planes, the caller's one quantize for several products of the same rows)
+    const auto prod = [&](const Mat& w, float* y, int64_t ld, const uint16_t* act, bool quantized = false) {
+        if (!i8 || !w.q8()) return product(w, y, ld, act, rows, st);   // (a Q6_K matrix: v1's)
         const uint16_t* sc = q8_scales_t(w, sct_[0], st);
-        pq8::quantize_h(act, true, rows, w.K, w.K, a8_, st);
+        if (!quantized) pq8::quantize_h(act, true, rows, w.K, w.K, a8_, st);
         pq8::gemm(reinterpret_cast<const int8_t*>(w.w), sc, w.rows, w.K, a8_, rows, y, ld, pq8::Epilogue::Store, st);
     };
     if (l0 == 0) attn_input(0);
@@ -268,7 +274,20 @@ void PromptPath::forward_q8(int l0, int l1, int rows, int64_t pos0, const int32_
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
-        prod(w.qgkv, qg_, QG, ab_);
+        if (!w.attn_split) {
+            prod(w.qgkv, qg_, QG, ab_);
+        } else {   // the four apart (a UD mix): each its own type's product, one int8 quantize of the rows for the Q8_0 ones
+            const Mat* ms[4] = {&w.aq, &w.ag, &w.ak, &w.av};
+            const int64_t at[4] = {0, qd, 2 * qd, 2 * qd + kd};
+            bool quantized = false;
+            for (int k = 0; k < 4; ++k) {
+                if (i8 && ms[k]->q8() && !quantized) {
+                    pq8::quantize_h(ab_, true, rows, E, E, a8_, st);
+                    quantized = true;
+                }
+                prod(*ms[k], qg_ + at[k], QG, ab_, quantized);
+            }
+        }
         Prep p;
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
@@ -283,7 +302,7 @@ void PromptPath::forward_q8(int l0, int l1, int rows, int64_t pos0, const int32_
         prod(w.o, tmp_, E, ab_);
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
         wg::norm_pack(x_, w.ffn_norm, g.rms_eps, E, rows, ab_, nullptr, st);
-        if (i8) {   // gate and up share their input rows: quantized once, one launch
+        if (i8 && w.gate.q8() && w.up.q8()) {   // gate and up share their input rows: quantized once, one launch
             pq8::quantize_h(ab_, true, rows, E, E, a8_, st);
             const pq8::Segment seg[2] = {{reinterpret_cast<const int8_t*>(w.gate.w), w.gate.rows, q8_scales_t(w.gate, sct_[0], st), gf_, F},
                                          {reinterpret_cast<const int8_t*>(w.up.w), w.up.rows, q8_scales_t(w.up, sct_[1], st), uf_, F}};

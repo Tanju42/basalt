@@ -269,6 +269,7 @@ int f8_warps(const Call& c) {
 
 const Kernel& kernel_for(const Call& c, int nt) {
     const bool swiglu = c.epi == Epilogue::SwiGLU;
+    if (c.fmt == Format::Q6K) refuse("a Q6_K matrix (native_mmvq's, not a window kernel)", c);
     if ((c.fmt == Format::F8 || c.fmt == Format::Bf16) && swiglu) refuse("an FP8 or BF16 SwiGLU pair", c);
     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);
     if (c.fmt == Format::Bf16) return detail::bf16(nt);

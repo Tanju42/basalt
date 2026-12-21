@@ -95,11 +95,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             }
             wg::norm_pack(rows, w.norm, dg.eps, E, Rh, d.act, nullptr, s);
             const Mat& hm = m_.head();
-            wg::Call c;
-            c.fmt = hm.fmt;
-            c.K = E;
-            c.m[0] = {hm.w, hm.rows, hm.scale, d.hraw, hm.rows};
-            wg::gemm(c, d.act, Rh, sh.ws, s);
+            mat_product(sh, hm, d.hraw, hm.rows, Rh, d.act, s);
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
             // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the

@@ -4,6 +4,9 @@
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+
+#include <stdexcept>
 
 namespace basalt::models::museglimmer {
 
@@ -103,13 +106,75 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
     }
 }
 
-void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
+// A Q6_K matrix's product: the bf16 rows as Q8_1 blocks (the pack's Q6_K dot is llama.cpp's: Q8_1 activations, an exact integer
+// dot per block, fp32 sums), native_mmvq's Q6_K kernels over them (one summation order at every column count: a row's bits do
+// not depend on the rows beside it), the rows moved to y's row stride when it is wider than the matrix's rows.
+static void q6k_product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
+    if (!x.xq) throw std::runtime_error("museglimmer: a Q6_K product without its scratch");
+    const int K = (int) m.K, N = (int) m.rows;
+    bk::native_quantize_q8_1_bf16(static_cast<const uint16_t*>(act), x.xq, K, rows, st);
+    float* out = ld_y == N ? y : x.yc;
+    bk::native_mmvq(14, m.w, x.xq, out, K, N, rows, st);
+    if (out != y) cudaMemcpy2DAsync(y, (size_t) ld_y * 4, out, (size_t) N * 4, (size_t) N * 4, (size_t) rows, cudaMemcpyDeviceToDevice, st);
+}
+
+void mat_product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
+    if (m.q6k()) return q6k_product(x, m, y, ld_y, rows, act, st);
     wg::Call c;
     c.fmt = m.fmt;
     c.K = m.K;
     c.m[0] = {m.w, m.rows, m.scale, y, ld_y};
     c.n = 1;
     wg::gemm(c, act, rows, x.ws, st);
+}
+
+void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
+    mat_product(x, m, y, ld_y, rows, act, st);
+}
+
+// The attention's q, gate, k and v rows into x.qg ([rows][QG]): one stacked matrix (the release's, or four of one type), or the
+// four apart (a UD mix), each its own type's kernel; neighbouring Q8_0 ones run as one window call.
+void Session::attn_products(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st) {
+    const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
+    if (!w.attn_split) return product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+    const Mat* ms[4] = {&w.aq, &w.ag, &w.ak, &w.av};
+    const int64_t at[4] = {0, qd, 2 * qd, 2 * qd + kd};
+    for (int i = 0; i < 4;) {
+        int j = i;
+        while (j < 4 && j - i < wg::kMaxMatrices && ms[j]->q8()) ++j;
+        if (j == i) {   // a Q6_K one
+            product(x, *ms[i], x.qg + at[i], QG, rows, x.act, st);
+            ++i;
+            continue;
+        }
+        wg::Call c;
+        c.fmt = wg::Format::Q8;
+        c.K = g_.n_embd;
+        for (int k = i; k < j; ++k) c.m[k - i] = {ms[k]->w, ms[k]->rows, ms[k]->scale, x.qg + at[k], QG};
+        c.n = j - i;
+        wg::gemm(c, x.act, rows, x.ws, st);
+        i = j;
+    }
+}
+
+// The MLP's gate and up: one SwiGLU call when both are windows' (Q8_0 or NVFP4), else each its own product into fp32 rows and the
+// SwiGLU rounded once to bf16 (the epilogue's formula), into x.act_h.
+void Session::gate_up(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st) {
+    if (!w.gate.q6k() && !w.up.q6k()) {
+        wg::Call c;
+        c.fmt = w.gate.fmt;
+        c.K = g_.n_embd;
+        c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
+        c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
+        c.n = 2;
+        c.epi = wg::Epilogue::SwiGLU;
+        c.act_out = x.act_h;
+        wg::gemm(c, x.act, rows, x.ws, st);
+        return;
+    }
+    product(x, w.gate, x.gf, g_.n_ff, rows, x.act, st);
+    product(x, w.up, x.uf, g_.n_ff, rows, x.act, st);
+    swiglu_bf16(x.gf, x.uf, (int64_t) rows * g_.n_ff, x.act_h, st);
 }
 
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
@@ -142,7 +207,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        attn_products(x, w, rows, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         p.pos = pos;
@@ -166,17 +231,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out as the down product's bf16 rows
-        {
-            wg::Call c;
-            c.fmt = w.gate.fmt;
-            c.K = E;
-            c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
-            c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
-            c.n = 2;
-            c.epi = wg::Epilogue::SwiGLU;
-            c.act_out = x.act_h;
-            wg::gemm(c, x.act, rows, x.ws, st);
-        }
+        gate_up(x, w, rows, st);
         product(x, w.down, x.mlp, E, rows, x.act_h, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
