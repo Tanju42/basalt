@@ -126,6 +126,9 @@ From Meta's Muse Glimmer 1.5 NVFP4 release and a GGUF of it (tools/convert/gguf_
                      Meta's BF16 release's lm_head (for a GGUF whose head is Q6_K: ~0.0055 instead of ~0.02 relative RMS)
   --bf16-dir DIR     Meta's BF16 release: the source of --head q8_0; with --verify also the cross-check of every matrix's
                      dequantized rows against it
+  --rebalance FILE   with it (needs --bf16-dir DIR and --imatrix FILE): {"tensors": {"blk.N.ffn_down.weight": "Q6_K", ...}}: those Q8_0 (or Q5_K)
+                     text matrices of the GGUF are Q6_K in the pack, rounded from the BF16 release by ggml's quantize_q6_K with the
+                     importance matrix (libggml-base.so: --ggml-lib or $GGML_BASE_LIB); --q6-cache DIR: NAME.q6k rows rounded beforehand
   --gguf-origin TEXT recorded in the pack's meta beside the GGUF's sha256 (where it came from)
 
 From an EXL3 checkpoint (--sections-from with --exl3)
@@ -708,6 +711,15 @@ def main():
     ap.add_argument("--bf16-dir", metavar="DIR",
                     help="with a Muse Glimmer --checkpoint and --gguf: Meta's BF16 release (--head q8_0's source; with --verify "
                          "the cross-check of the dequantized rows)")
+    ap.add_argument("--rebalance", metavar="FILE",
+                    help="with a Muse Glimmer --checkpoint and --gguf (and --bf16-dir, --imatrix): a JSON file {\"tensors\": {GGUF name: \"Q6_K\"}} "
+                         "of the Q8_0 (or Q5_K) text matrices the pack holds as Q6_K, rounded from the BF16 release with ggml's quantizer")
+    ap.add_argument("--imatrix", metavar="FILE",
+                    help="with --rebalance (and --verify of a rebalanced pack): llama.cpp's importance matrix of the GGUF (imatrix_unsloth.gguf_file)")
+    ap.add_argument("--q6-cache", metavar="DIR",
+                    help="with --rebalance: a directory of NAME.q6k files (the rounded rows of a matrix, from the same quantizer) read instead of rounding again")
+    ap.add_argument("--ggml-lib", metavar="FILE",
+                    help="with --rebalance (and --verify of a rebalanced pack): libggml-base.so of the llama.cpp build whose quantizer is used (default $GGML_BASE_LIB)")
     ap.add_argument("--gguf-origin", metavar="TEXT",
                     help="with a Muse Glimmer --checkpoint and --gguf: where the GGUF came from, recorded in the pack's meta")
     ap.add_argument("--mlp-nvfp4", action="store_true",
@@ -807,7 +819,12 @@ def main():
         if len(a.gguf) != 1 or a.sections_from or a.mmproj or a.dspark or a.dflash2 or a.hf_dir or a.nvfp4 \
                 or a.splice or a.into or a.exl3 or a.dense_q8_0 or a.requant_dense_q6k or a.dry_run or a.head in ("fp8", "nvfp4"):
             ap.error("a Muse Glimmer --checkpoint with --gguf takes one --gguf FILE and only --out, --drafter, --name, --workers, "
-                     "--force, --head gguf|q8_0, --bf16-dir, --gguf-origin (or --verify PACK, --drafter, --bf16-dir)")
+                     "--force, --head gguf|q8_0, --bf16-dir, --gguf-origin, --rebalance, --imatrix, --q6-cache, --ggml-lib (or --verify PACK, "
+                     "--drafter, --bf16-dir, --imatrix, --ggml-lib)")
+        if a.rebalance and (not a.bf16_dir or not a.imatrix or not Path(a.rebalance).is_file() or not Path(a.imatrix).is_file()):
+            ap.error("--rebalance FILE needs --bf16-dir DIR and --imatrix FILE (both given, existing)")
+        if (a.imatrix or a.q6_cache or a.ggml_lib) and not (a.rebalance or a.verify):
+            ap.error("--imatrix, --q6-cache and --ggml-lib go with --rebalance (or --verify of a rebalanced pack)")
         if not Path(a.gguf[0]).is_file():
             ap.error(f"missing input: {a.gguf[0]}")
         if a.bf16_dir and not Path(a.bf16_dir).is_dir():
@@ -815,11 +832,11 @@ def main():
         if a.head == "q8_0" and not a.bf16_dir:
             ap.error("--head q8_0 rounds the head from Meta's BF16 release: give --bf16-dir DIR")
         if a.verify:
-            if a.out or a.head or a.gguf_origin:
-                ap.error("--verify with --checkpoint and --gguf takes nothing else but --drafter and --bf16-dir")
+            if a.out or a.head or a.gguf_origin or a.rebalance or a.q6_cache:
+                ap.error("--verify with --checkpoint and --gguf takes nothing else but --drafter, --bf16-dir, --imatrix and --ggml-lib")
             import verify_gguf_museglimmer
             try:
-                ok = verify_gguf_museglimmer.verify(a.verify, a.checkpoint, a.gguf[0], a.drafter, a.bf16_dir)
+                ok = verify_gguf_museglimmer.verify(a.verify, a.checkpoint, a.gguf[0], a.drafter, a.bf16_dir, imatrix=a.imatrix, ggml_lib=a.ggml_lib)
             except S.ConvertError as e:
                 die(str(e))
             sys.exit(0 if ok else 1)
@@ -828,8 +845,8 @@ def main():
         import gguf_museglimmer as GM
         GM.build(a, Job, fingerprint, die)
         return
-    if a.head in ("q8_0", "gguf") or a.bf16_dir or a.gguf_origin:
-        ap.error("--head gguf|q8_0, --bf16-dir and --gguf-origin go with a Muse Glimmer --checkpoint and --gguf")
+    if a.head in ("q8_0", "gguf") or a.bf16_dir or a.gguf_origin or a.rebalance or a.imatrix or a.q6_cache or a.ggml_lib:
+        ap.error("--head gguf|q8_0, --bf16-dir, --gguf-origin, --rebalance, --imatrix, --q6-cache and --ggml-lib go with a Muse Glimmer --checkpoint and --gguf")
     if a.verify and a.checkpoint and not a.gguf:   # a pack built from Mistral's or Meta's release: repeat its conversion
         glimmer = checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"
         if a.out or a.sections_from or a.dspark or a.dflash2 or (a.drafter and not glimmer):

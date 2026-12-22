@@ -97,13 +97,17 @@ def undo_order() -> np.ndarray:
     return inv
 
 
+def G_sha(path: str) -> str:
+    return G.sha256_file(pathlib.Path(path))
+
+
 def q8_0_rows(rows: np.ndarray) -> np.ndarray:
     """Q8_0 rows as bytes [n][K/32 * 34] -> float32 [n][K]."""
     return G.dequant(rows, "Q8_0")
 
 
 def verify(pack: str, checkpoint: str, gguf: str, drafter: str | None = None, bf16_dir: str | None = None,
-           full_hash: bool = True) -> bool:
+           full_hash: bool = True, imatrix: str | None = None, ggml_lib: str | None = None) -> bool:
     import tokenizer
     t0 = time.time()
     problems: list[str] = []
@@ -192,7 +196,22 @@ def verify(pack: str, checkpoint: str, gguf: str, drafter: str | None = None, bf
             bad(f"drafter {name}: a source of the pack the drafter release lacks")
 
     g = M.Geometry(ck)
-    plan = G.Plan(gg, ck, g, dck, head, bck)
+    rebalance = None
+    rrec = w.get("rebalance")
+    if rrec is not None:
+        if bck is None or not imatrix:
+            raise S.ConvertError(f"{pack}: a rebalanced pack (meta.weights.rebalance): give --bf16-dir DIR and --imatrix FILE (the repeat needs them)")
+        if rrec["imatrix"]["sha256"] != G_sha(imatrix) or rrec["imatrix"]["size"] != pathlib.Path(imatrix).stat().st_size:
+            bad(f"{imatrix}: differs from the importance matrix the pack records")
+        rebalance = G.Rebalance(rrec["tensors"], imatrix, None, ggml_lib, rrec.get("quantizer", {}).get("origin"))
+        if rebalance.q.sha256() != rrec["quantizer"]["sha256"]:
+            bad(f"{rebalance.q.path}: not the quantizer library the pack records")
+        rb = rrec["bf16_release"]
+        if rb["config_sha256"] != hashlib.sha256((bck.dir / "config.json").read_bytes()).hexdigest() or \
+                {s_["path"]: (s_["size"], s_["fingerprint_sha256_first_last_64mib_and_size"]) for s_ in rb["shards"]} != \
+                {p_.name: (p_.stat().st_size, convert_job.fingerprint(p_)) for p_ in bck.shards}:
+            bad("--bf16-dir: not the BF16 release the pack's rebalance was rounded from")
+    plan = G.Plan(gg, ck, g, dck, head, bck, rebalance)
     if [it[0] for it in plan.items] != list(meta["tensors"]):
         bad("the tensor table's names or order differ from the plan of the release and the GGUF")
     types = Counter(t["type"] for t in meta["tensors"].values() if t["type"] in G.BLOCKS)
@@ -242,7 +261,7 @@ def verify(pack: str, checkpoint: str, gguf: str, drafter: str | None = None, bf
     st = gguf_bits(meta, gmap, goff, gg, g, bad)
     print(f"  bits: {sum(st['copied'].values())} matrices block-copied from the GGUF ({', '.join(f'{n} {t}' for t, n in sorted(st['copied'].items()))}; "
           f"q/k rows put back), {st['requant']} Q5_K matrices rounded to Q8_0 (rel-RMS vs their Q5_K values, worst "
-          f"{st['requant_worst']:.4f}, bound {REQUANT_REL_RMS}), {st['bf16_head']} head rounded from BF16, {st['norms']} norms/constants "
+          f"{st['requant_worst']:.4f}, bound {REQUANT_REL_RMS}), {st['bf16_head']} head rounded from BF16, {st['rebalanced']} matrices rounded to Q6_K from BF16 (the rebalance), {st['norms']} norms/constants "
           "compared bit for bit (FAIL lines above name any that differ)", flush=True)
     gguf_metadata(meta, gg, bad)
     n_rel = release_bits(meta, gmap, goff, ck, dck, bad)
@@ -256,7 +275,7 @@ def verify(pack: str, checkpoint: str, gguf: str, drafter: str | None = None, bf
 def gguf_bits(meta: dict, gmap, goff: int, gg: G.Gguf, g: M.Geometry, bad) -> dict:
     """Every GGUF tensor against the pack's bytes, rebuilt from the pack alone; the pack holds nothing else of the text."""
     inv, covered = undo_order(), set()
-    st = {"copied": Counter(), "requant": 0, "requant_worst": 0.0, "bf16_head": 0, "norms": 0}
+    st = {"copied": Counter(), "requant": 0, "requant_worst": 0.0, "bf16_head": 0, "norms": 0, "rebalanced": 0}
 
     def raw(name):
         t = meta["tensors"][name]
@@ -281,6 +300,15 @@ def gguf_bits(meta: dict, gmap, goff: int, gg: G.Gguf, g: M.Geometry, bad) -> di
                     bad(f"{name}: how {how} only for a Q8_0 output.weight (the GGUF's head is left out)")
                 covered.add("output.weight")
                 st["bf16_head"] += 1
+                continue
+            if how == G.REBALANCE_HOW:
+                gname = name
+                if ty != "Q6_K" or gname not in gg.t or gg.t[gname][0].type_name not in G.REBALANCE_FROM or gname not in meta["weights"].get("rebalance", {}).get("tensors", {}):
+                    bad(f"{name}: how {how} only for a Q6_K matrix the pack's rebalance names, whose GGUF tensor is Q8_0 or Q5_K")
+                if G.ne_of(gg.t[gname][0]) != [K, R]:
+                    bad(f"{name}: [{K}, {R}] is not the GGUF's {G.ne_of(gg.t[gname][0])}")
+                covered.add(gname)
+                st["rebalanced"] += 1
                 continue
             requant = "q5k_to_q8_0" in how
             if not (how.startswith("gguf_block_copy") or requant):
@@ -481,11 +509,13 @@ def main():
     ap.add_argument("--checkpoint", required=True, help="Meta's NVFP4 release directory the pack was built from")
     ap.add_argument("--gguf", required=True, help="the GGUF the pack was built from")
     ap.add_argument("--drafter", help="the drafter release directory the pack's dflash.* tensors were built from")
+    ap.add_argument("--imatrix", help="the importance matrix of a rebalanced pack (meta.weights.rebalance)")
+    ap.add_argument("--ggml-lib", help="libggml-base.so of a rebalanced pack's quantizer")
     ap.add_argument("--bf16-dir", help="Meta's BF16 release: also compare sampled dequantized rows and the norms with it (required for a head rounded from BF16)")
     ap.add_argument("--no-hash", action="store_true", help="skip the GGUF's full SHA-256 (the fingerprint is still checked)")
     a = ap.parse_args()
     try:
-        sys.exit(0 if verify(a.pack, a.checkpoint, a.gguf, a.drafter, a.bf16_dir, not a.no_hash) else 1)
+        sys.exit(0 if verify(a.pack, a.checkpoint, a.gguf, a.drafter, a.bf16_dir, not a.no_hash, a.imatrix, a.ggml_lib) else 1)
     except S.ConvertError as e:
         print("error:", e, file=sys.stderr)
         sys.exit(1)

@@ -45,6 +45,7 @@ from __future__ import annotations
 import hashlib
 import json
 import pathlib
+import re
 import struct
 import sys
 import tempfile
@@ -75,6 +76,10 @@ TEXT_TYPES = tuple(BLOCKS)               # the GGUF types a text matrix may have
 REQUANT = {"Q5_K": Q8_0}                 # a GGUF type the pack does not hold -> the one it is rounded to
 QK, QBYTES = BLOCKS[Q8_0]                # a Q8_0 block: 32 values, fp16 scale + 32 int8
 HEADS = ("gguf", "q8_0")                 # --head: the GGUF's own head, or Q8_0 rounded from the BF16 release
+Q6_K = "Q6_K"
+REBALANCE_HOW = "bf16_to_q6_k"           # a Q8_0 / Q5_K matrix of the GGUF rounded to Q6_K from Meta's BF16 values (--rebalance)
+REBALANCE_FROM = ("Q8_0", "Q5_K")        # the GGUF types a rebalanced matrix may have had
+MATRIX_NAME = re.compile(r"^blk\.\d+\.(attn_q|attn_gate|attn_k|attn_v|attn_output|ffn_gate|ffn_up|ffn_down)\.weight$")
 HEAD = 128
 ATTN = ("q", "gate", "k", "v")           # the order of a layer's attention matrices in attn_qgkv
 ROW_CHUNK_BYTES = 64 << 20               # bytes of rows read at once
@@ -263,6 +268,63 @@ def pack_kv(gg: Gguf, ck: M.Checkpoint, g: M.Geometry, name: str, dg=None) -> di
     return kv
 
 
+def bf16_rows_f32(raw: np.ndarray) -> np.ndarray:
+    """BF16 rows as bytes [n][2K] -> float32 [n][K]."""
+    return (np.ascontiguousarray(raw, np.uint8).view("<u2").astype(np.uint32) << np.uint32(16)).view("<f4")
+
+
+class Rebalance:
+    """The text matrices of the GGUF that the pack holds as Q6_K instead of the GGUF's Q8_0 (or Q5_K): `tensors` maps a GGUF
+    tensor name to "Q6_K". Each is rounded from Meta's BF16 release with ggml's Q6_K quantizer and the importance matrix `imatrix`
+    (llama.cpp's imatrix of the mix, per matrix: mean squared input activation per column); `cache` (optional) is a directory of
+    `NAME.q6k` files of the same rows, written beforehand by the same quantizer, read instead of rounding again."""
+
+    def __init__(self, tensors: dict, imatrix: str, cache: str | None = None, lib: str | None = None, origin: str | None = None):
+        import ggml_requant as RQ
+        bad = {n: t for n, t in tensors.items() if t != Q6_K}
+        if bad:
+            raise S.ConvertError(f"rebalance: only Q6_K is a target type, not {sorted(set(bad.values()))}")
+        if not tensors:
+            raise S.ConvertError("rebalance: no tensors")
+        stray = sorted(n for n in tensors if not MATRIX_NAME.match(n))
+        if stray:
+            raise S.ConvertError(f"rebalance: not a layer's attention or FFN matrix (the embedding and the head are excluded): {', '.join(stray[:4])}")
+        self.tensors, self.imatrix_path, self.origin = dict(tensors), pathlib.Path(imatrix), origin
+        self.cache = pathlib.Path(cache) if cache else None
+        try:
+            self.q = RQ.Quantizer(lib)
+            self.im = RQ.load_imatrix(imatrix)
+        except (OSError, ValueError) as e:
+            raise S.ConvertError(f"rebalance: {e}")
+        self.RQ = RQ
+        missing = sorted(n for n in tensors if n not in self.im)
+        if missing:
+            raise S.ConvertError(f"rebalance: no importance matrix entry for {', '.join(missing[:4])}")
+
+    def chunks(self, bf16: M.Checkpoint, gname: str, base: str, rows: int, K: int):
+        rb = K // BLOCKS[Q6_K][0] * BLOCKS[Q6_K][1]
+        step = max(HEAD, REQUANT_VALUES // K // HEAD * HEAD)
+        mm = None
+        cached = self.cache / f"{gname}.q6k" if self.cache is not None else None
+        if cached is not None and cached.is_file() and cached.stat().st_size == rows * rb:
+            mm = np.memmap(cached, dtype=np.uint8, mode="r")
+        for r0 in range(0, rows, step):
+            n = min(step, rows - r0)
+            if mm is not None:
+                yield mm[r0 * rb:(r0 + n) * rb].tobytes()
+            else:
+                yield self.q.q6_k(bf16_rows_f32(bf16.raw_rows(base + ".weight", r0, n, K * 2)), self.im[gname]).tobytes()
+
+    def record(self, bf16: M.Checkpoint, fingerprint) -> dict:
+        return {"tensors": dict(sorted(self.tensors.items())), "count": len(self.tensors), "target": Q6_K, "from": list(REBALANCE_FROM),
+                "how": REBALANCE_HOW, "source": "Meta's BF16 release values rounded to Q6_K by ggml's quantize_q6_K with the importance matrix",
+                "imatrix": {"path": self.imatrix_path.name, "size": self.imatrix_path.stat().st_size, "sha256": self.RQ.sha256_file(self.imatrix_path)},
+                "quantizer": {"lib": self.q.path.name, "sha256": self.q.sha256(), "origin": self.origin},
+                "bf16_release": {"dir": bf16.dir.name, "config_sha256": hashlib.sha256((bf16.dir / "config.json").read_bytes()).hexdigest(),
+                                 "shards": [{"path": p.name, "size": p.stat().st_size, "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}
+                                            for p in bf16.shards]}}
+
+
 def how_of(requant: bool, qk: bool, stacked: bool) -> str:
     """The `how` of a text matrix: gguf_block_copy (verbatim), _qk_unpermuted (q or k: rows put back in the release's
     order), _qgkv (the stacked attn_qgkv), gguf_q5k_to_q8_0 (a Q5_K matrix rounded to Q8_0)."""
@@ -277,8 +339,12 @@ class Plan(M.Plan):
     are checkpoint_museglimmer's. `head` is "gguf" (the GGUF's) or "q8_0" (Q8_0 rounded from `bf16`, Meta's BF16 release)."""
 
     def __init__(self, gg: Gguf, ck: M.Checkpoint, g: M.Geometry, dck: M.Checkpoint | None = None, head: str = "gguf",
-                 bf16: M.Checkpoint | None = None):
+                 bf16: M.Checkpoint | None = None, rebalance: Rebalance | None = None):
         self.gg, self.ck, self.g = gg, ck, g
+        self.rebalance = rebalance
+        self.rebalanced: set[str] = set()
+        if rebalance is not None and bf16 is None:
+            raise S.ConvertError("--rebalance rounds Q8_0 matrices to Q6_K from Meta's BF16 release: give --bf16-dir DIR")
         self.items: list[tuple] = []
         self.dg = None
         self.used: set[str] = set()
@@ -292,7 +358,7 @@ class Plan(M.Plan):
             raise S.ConvertError(f"{gg.path.name}: {gg.kv.get(f'{GGUF_ARCH}.block_count')} layers, config.json {g.n_layers}")
         # one stacked attn_qgkv per layer when every attention matrix is (or is rounded to) Q8_0, else four tensors
         rows = {"q": qd, "gate": qd, "k": kd, "v": kd}
-        types = {REQUANT.get(t, t) for l in range(g.n_layers) for n in ATTN
+        types = {self.ptype(f"blk.{l}.attn_{n}.weight", t) for l in range(g.n_layers) for n in ATTN
                  for t in [gg.need(f"blk.{l}.attn_{n}.weight", TEXT_TYPES, [h, rows[n]])]}
         self.layout = "stacked" if types == {Q8_0} else "split"
         self.mat("token_embd.weight", [("token_embd.weight", g.n_vocab, False, T + "embed_tokens")], h)
@@ -322,10 +388,20 @@ class Plan(M.Plan):
         left = [k for k in gg.t if k not in self.used]
         if left:
             raise S.ConvertError(f"{gg.path.name}: tensors with no place in the pack: " + ", ".join(left[:8]))
+        if rebalance is not None and set(rebalance.tensors) != self.rebalanced:
+            raise S.ConvertError("rebalance: not text matrices of this pack: " + ", ".join(sorted(set(rebalance.tensors) - self.rebalanced)[:8]))
         if dck is not None:
             D.add(self, dck)
         if V.present(ck):
             V.add(self)
+
+    def ptype(self, gname: str, gt: str) -> str:
+        """The pack type of a GGUF matrix of type `gt`: the rebalance's Q6_K, else the GGUF's (a Q5_K one rounded to Q8_0)."""
+        if self.rebalance is not None and gname in self.rebalance.tensors:
+            if gt not in REBALANCE_FROM:
+                raise S.ConvertError(f"{gname} is {gt} in the GGUF: a rebalanced matrix is Q8_0 or Q5_K there")
+            return Q6_K
+        return REQUANT.get(gt, gt)
 
     def mat(self, name, parts, K):
         """Matrices `parts` ((GGUF name, rows, q/k rows reordered, release base)) stacked by rows into the pack matrix `name`
@@ -342,16 +418,24 @@ class Plan(M.Plan):
                 raise S.ConvertError(f"{gname}: {e} (the GGUF and the release differ in shape)")
             self.used.add(gname)
             gtypes.append(gt)
-            ptypes.add(REQUANT.get(gt, gt))
+            ptypes.add(self.ptype(gname, gt))
         if len(ptypes) != 1:
             raise S.ConvertError(f"{name}: its parts are {', '.join(sorted(ptypes))}; one matrix has one type")
         ptype = ptypes.pop()
+        rebal = self.rebalance is not None and parts[0][0] in self.rebalance.tensors
+        if rebal and len(parts) != 1:
+            raise S.ConvertError(f"{name}: a rebalanced matrix is one GGUF tensor, not a stack")
         requant = any(gt != ptype for gt in gtypes)
-        how = how_of(requant, any(p[2] for p in parts), len(parts) > 1)
+        how = REBALANCE_HOW if rebal else how_of(requant, any(p[2] for p in parts), len(parts) > 1)
+        if rebal:
+            self.rebalanced.add(parts[0][0])
 
         def chunks():
             perm = qk_perm()
-            for (gname, rows, reorder, _), gt in zip(parts, gtypes):
+            for (gname, rows, reorder, base), gt in zip(parts, gtypes):
+                if rebal:
+                    yield from self.rebalance.chunks(self.bf16, gname, base, rows, K)
+                    continue
                 rb = row_bytes(K, gt)
                 step = max(HEAD, (ROW_CHUNK_BYTES // rb if gt == ptype else REQUANT_VALUES // K) // HEAD * HEAD)
                 for r0 in range(0, rows, step):
@@ -362,7 +446,8 @@ class Plan(M.Plan):
                     if reorder:
                         a = a.reshape(n // HEAD, HEAD, -1)[:, perm, :].reshape(n, -1)
                     yield np.ascontiguousarray(a).tobytes()
-        self.add(name, ptype, [K, sum(p[1] for p in parts)], chunks, how, ["gguf:" + p[0] for p in parts])
+        self.add(name, ptype, [K, sum(p[1] for p in parts)], chunks, how,
+                 [f"bf16:{parts[0][3]}.weight"] if rebal else ["gguf:" + p[0] for p in parts])
 
     def head_from_bf16(self):
         """`output.weight` as Q8_0 rounded from the BF16 release's lm_head; the GGUF's head is checked (shape, supported type)
@@ -447,10 +532,14 @@ def build(a, Job, fingerprint, die) -> None:
         g = M.Geometry(ck)
         gg = Gguf(a.gguf[0])
         dck = M.Checkpoint(a.drafter, single=True) if D.present(a) else None
-        bck = M.Checkpoint(bf16_dir) if bf16_dir and head == "q8_0" else None
-        if bf16_dir and head != "q8_0":
+        rebalance = None
+        if getattr(a, "rebalance", None):
+            spec = json.loads(pathlib.Path(a.rebalance).read_text())
+            rebalance = Rebalance(spec["tensors"], a.imatrix, getattr(a, "q6_cache", None), getattr(a, "ggml_lib", None), spec.get("origin"))
+        bck = M.Checkpoint(bf16_dir) if bf16_dir and (head == "q8_0" or rebalance is not None) else None
+        if bf16_dir and head != "q8_0" and rebalance is None:
             print(f"note: --bf16-dir is read for --head q8_0 and by --verify only; this head is the GGUF's", flush=True)
-        plan = Plan(gg, ck, g, dck, head, bck)
+        plan = Plan(gg, ck, g, dck, head, bck, rebalance)
         name = a.name or default_name(gg, head, plan.layout)
         kv = pack_kv(gg, ck, g, name, plan.dg)
         print(f"hashing {gg.path.name} ({gg.size / (1 << 30):.2f} GiB)", flush=True)
@@ -482,6 +571,8 @@ def build(a, Job, fingerprint, die) -> None:
                 tens[name_] = {"type": type_name, "type_id": TYPE_ID[type_name], "shape": [int(x) for x in ne],
                                "bytes": Plan.type_bytes(type_name, ne), "offset": off, "how": how}
             meta = meta_json(a, ck, gg, sha, kv, tens, name, fingerprint, dck, plan.norm_stats, plan.layout, head, head_src)
+            if rebalance is not None:
+                meta["weights"]["rebalance"] = rebalance.record(bck, fingerprint)
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
